@@ -1,0 +1,23 @@
+# ResQShip — Implementation Plan (Phases 1–10)
+
+**Target Deadline**: Sunday, 27 December 2026, 11:59 PM IST
+**Critical Path**: `P2.1 (DB)` → `P2.2 (TMS Client)` → `P3.1 (Business Engine)` → `P4.1–P4.3 (AI Agent + Redactor)` → `P5.1 (Chat/Simulator)` → `P6.1–P6.2 (Ops Console)` → `P7.1–P7.2 (Workflow + Voice)` → `P9.1 (300-Conv Eval + E2E)` → `P10.1 (Deploy)`.
+
+| Task ID | Phase | Objective | Deps | Expected Files / Modules | Acceptance Criteria & Test Cases |
+|---|---|---|---|---|---|
+| **P1.1** | Phase 1 | Challenge discovery, dataset analysis & 20 planning docs | — | `discovery.md`, `CHALLENGE.md`, `docs/*.md` | All M1–M6 & B1–B3 mapped; `discovery.md` ≤ 2 pages (**DONE**) |
+| **P2.1** | Phase 2 | Initialize monorepo (`backend/`, `frontend/`), env, Supabase schema & RLS | P1.1 | `backend/package.json`, `supabase/migrations/001_init.sql` | All 14 tables created with constraints/indexes; RLS enabled |
+| **P2.2** | Phase 2 | Build TMS client (`TokenBucketRateLimiter`, `retryWithBackoff`, `Idempotency-Key`, tenant/sync/write-back) | P2.1 | `backend/src/tms/client.js`, `sync.js`, `writeBack.js`, `pincodes.js` | Supertest/Vitest mocks verify 429 `Retry-After`, 5xx retry, lost-write reconciliation |
+| **P2.3** | Phase 2 | Seed/sync initial NDRs from TMS sandbox into PostgreSQL | P2.1, P2.2 | `backend/src/tms/sync.js` | `ndr_events` & `shipments` populated without duplicates (`UNIQUE(ndr_id)`) |
+| **P3.1** | Phase 3 | Implement deterministic `NdrBusinessEngine` (IST dates, no Sunday, address completeness, 1-reminder, STOP, no-promise) | P2.1 | `backend/src/engine/rules.js`, `stateMachine.js` | Vitest suite covers Sunday rejection, +4d rejection, 1-reminder cap, STOP block |
+| **P4.1** | Phase 4 | Build `PiiRedactor` (context + AI-log masking without breaking address NLU) & `LanguageDetector` (`en`, `hi`, `hinglish`, `ta` + `null` fallback) | P3.1 | `backend/src/agent/redactor.js`, `language.js` | Unit tests prove zero phones/stored addresses leak to LLM & zero PII in AI logs; address correction NLU preserved; 613 `null` cases fall back cleanly |
+| **P4.2** | Phase 4 | Build Gemini `LlmProvider` + structured JSON schema + tool loop for all 9 gold actions | P4.1 | `backend/src/agent/geminiClient.js`, `orchestrator.js`, `tools.js` | Agent handles all 9 gold actions (`reattempt`, `address_update`, `prepaid`, `rto`, `no_reply`, `close_politely`, `redirect`, `no_promise`, `opt_out`) with confirmation gate |
+| **P5.1** | Phase 5 | Build `MessagingProvider` adapter + WhatsApp simulator API endpoints | P3.1, P4.2 | `backend/src/messaging/provider.js`, `routes/simulator.js` | Customer replies trigger agent & persist `body` + `body_redacted` |
+| **P6.1** | Phase 6 | Initialize React + Vite + Tailwind + shadcn/ui + Auth + Layout | P2.1 | `frontend/src/App.jsx`, `components/Layout.jsx`, `pages/Login.jsx` | Supabase Auth login works; protected routes redirect when unauthenticated |
+| **P6.2** | Phase 6 | Build Ops Dashboard, Shipments, NDR Cases, Timeline & Conversations UI | P5.1, P6.1 | `frontend/src/pages/Dashboard.jsx`, `Cases.jsx`, `ShipmentDetail.jsx`, `Conversations.jsx` | Live DB data rendered; WhatsApp simulator clearly badged `SIMULATED` |
+| **P6.3** | Phase 6 | Build Human Takeover, AI Activity, Analytics, Audit Logs & Settings UI | P6.2 | `frontend/src/pages/Takeover.jsx`, `AgentActivity.jsx`, `Analytics.jsx`, `AuditLogs.jsx`, `Settings.jsx` | Takeover pauses AI; manual TMS override works; real cost/rescue shown |
+| **P7.1** | Phase 7 | Build DB-backed SLA/Reminder scheduler + TMS Poller + Webhook receiver | P3.1, P5.1 | `backend/src/workflows/scheduler.js`, `routes/webhooks.js` | 30m SLA tracked; max 1 reminder sent; restart-safe via `next_action_at` |
+| **P7.2** | Phase 7 | Implement Outbound Voice Provider adapter (B1) + Voice Tracking UI | P7.1, P6.2 | `backend/src/voice/provider.js`, `frontend/src/pages/VoiceCalls.jsx` | Non-responders trigger voice call record; failure escalates to ops |
+| **P8.1** | Phase 8 | Enhance Pincode serviceability caching (B2), Hindi/Tamil script tuning (B3) & cost analytics | P2.2, P4.2 | `backend/src/tms/pincodes.js`, `backend/src/analytics/metrics.js` | Passes all 11 `must_reject_pincode` eval cases & native-script checks |
+| **P9.1** | Phase 9 | Run 300-conversation Eval Harness (`sample_conversations.jsonl`) + Vitest + Playwright E2E | P8.1 | `backend/tests/eval/runEval.js`, `frontend/e2e/*.spec.js` | ≥90% accuracy across 300 gold conversations; all unit/API/E2E tests pass |
+| **P10.1** | Phase 10 | Deploy Frontend (Vercel) & Backend (Render/Railway), verify live link & prep 20-min walkthrough | P9.1 | `README.md`, live URLs | Live app reachable, zero secrets in GitHub, walkthrough script ready |
