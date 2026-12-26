@@ -8,6 +8,7 @@ import { TmsRateLimiter, PRIORITY } from '../src/tms/rateLimiter.js';
 import { TmsClient, TmsError } from '../src/tms/client.js';
 import { TmsWriteBackService, buildIdempotencyKey } from '../src/tms/writeBack.js';
 import { PincodeService } from '../src/tms/pincodes.js';
+import { TmsSyncService } from '../src/tms/sync.js';
 import { hashPhone, maskPhone, encryptPhone, decryptPhone } from '../src/utils/crypto.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -211,5 +212,101 @@ describe('P2.2 Global TMS Rate Limiter, Retries, Pagination & Idempotency', () =
     expect(good.valid).toBe(true);
     expect(good.serviceable).toBe(true);
     expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves existing non-null customer preferred_language when an unrelated shipment sync arrives with the same phone_hash', async () => {
+    const tables = {
+      customers: [],
+      shipments: [],
+      delivery_attempts: [],
+      ndr_events: [],
+      recovery_cases: [],
+      shipment_timeline_events: [],
+    };
+    let seq = 1;
+    const db = {
+      tables,
+      from(table) {
+        let filters = [];
+        let op = 'select';
+        let payload = null;
+        let opts = {};
+        let wantSingle = false;
+        let wantMaybe = false;
+        const q = {
+          select() { return q; },
+          eq(col, val) { filters.push((r) => r[col] === val); return q; },
+          insert(row) { op = 'insert'; payload = row; return q; },
+          upsert(row, o = {}) { op = 'upsert'; payload = row; opts = o; return q; },
+          single() { wantSingle = true; return q.then((r) => r); },
+          maybeSingle() { wantMaybe = true; return q.then((r) => r); },
+          then(resolve) {
+            const rows = tables[table];
+            if (op === 'insert') {
+              const added = { id: `${table}-${seq++}`, ...structuredClone(payload) };
+              rows.push(added);
+              return resolve({ data: wantSingle || wantMaybe ? added : [added], error: null });
+            }
+            if (op === 'upsert') {
+              const cols = String(opts.onConflict || 'id').split(',').map((c) => c.trim());
+              const idx = rows.findIndex((r) => cols.every((c) => r[c] === payload[c]));
+              if (idx >= 0) {
+                if (opts.ignoreDuplicates) return resolve({ data: null, error: null });
+                rows[idx] = { ...rows[idx], ...structuredClone(payload) };
+                return resolve({ data: wantSingle || wantMaybe ? rows[idx] : [rows[idx]], error: null });
+              }
+              const added = { id: `${table}-${seq++}`, ...structuredClone(payload) };
+              rows.push(added);
+              return resolve({ data: wantSingle || wantMaybe ? added : [added], error: null });
+            }
+            const matched = rows.filter((r) => filters.every((f) => f(r)));
+            return resolve({ data: wantMaybe ? matched[0] || null : matched, error: null });
+          },
+        };
+        return q;
+      },
+    };
+
+    const sync = new TmsSyncService({ tmsClient: {}, db });
+    await sync.persistNdrEvent({
+      ndr_id: 'NDRS-1',
+      awb: 'DLVS-1',
+      brand: 'BrandA',
+      reason_code: 'COD_NOT_READY',
+      attempt_no: 1,
+      attempted_at: '2026-12-26T10:00:00.000Z',
+      customer: { name: 'Shared Phone', phone: '9876543210', preferred_language: 'hi' },
+    });
+    await sync.persistNdrEvent({
+      ndr_id: 'NDRS-2',
+      awb: 'DLVS-2',
+      brand: 'BrandB',
+      reason_code: 'CUSTOMER_NOT_REACHABLE',
+      attempt_no: 1,
+      attempted_at: '2026-12-26T10:05:00.000Z',
+      customer: {
+        name: 'Shared Phone',
+        phone: '9876543210',
+        preferred_language: 'hinglish',
+        preferred_language_authoritative: true,
+      },
+    });
+
+    expect(tables.customers).toHaveLength(1);
+    expect(tables.customers[0].preferred_language).toBe('hi');
+
+    await sync.persistNdrEvent(
+      {
+        ndr_id: 'NDRS-3',
+        awb: 'DLVS-3',
+        brand: 'BrandC',
+        reason_code: 'CUSTOMER_NOT_REACHABLE',
+        attempt_no: 1,
+        attempted_at: '2026-12-26T10:10:00.000Z',
+        customer: { name: 'Shared Phone', phone: '9876543210', preferred_language: 'ta' },
+      },
+      { authoritativeLanguage: true }
+    );
+    expect(tables.customers[0].preferred_language).toBe('ta');
   });
 });

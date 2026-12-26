@@ -13,6 +13,14 @@ const REASONS = [
   '', 'CUSTOMER_NOT_REACHABLE', 'ADDRESS_ISSUE', 'FUTURE_DELIVERY_REQUESTED', 'CUSTOMER_REFUSED', 'COD_NOT_READY',
 ];
 
+const SYNTHETIC_TEST_AWBS = new Set([
+  'DLVS0467BB27',
+  'DLVSCB6B5C8F',
+  'DLVSA815A750',
+  'DLVSD9495833',
+  'DLVSCF691821',
+]);
+
 export function Cases() {
   const [page, setPage] = useState(1);
   const [state, setState] = useState('');
@@ -121,6 +129,11 @@ export function Cases() {
                     <Link to={`/shipments/${item.awb}`} className="text-indigo-700 hover:underline">
                       {item.awb}
                     </Link>
+                    {SYNTHETIC_TEST_AWBS.has(item.awb) && (
+                      <span className="ml-2 inline-block rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                        Synthetic test
+                      </span>
+                    )}
                   </td>
                   <td className="px-4 py-3">{item.brand}</td>
                   <td className="px-4 py-3 text-xs">{item.reason_code?.replaceAll('_', ' ')}</td>
@@ -136,7 +149,7 @@ export function Cases() {
                     )}
                   </td>
                   <td className="px-4 py-3 text-xs text-slate-600">
-                    {item.preferred_language || 'null'}
+                    {item.effective_language || item.preferred_language || 'null'}
                   </td>
                 </tr>
               ))

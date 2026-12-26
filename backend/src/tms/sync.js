@@ -9,12 +9,24 @@ export class TmsSyncService {
   /**
    * Persists a single NDR event idempotently. Never silently skips failures.
    */
-  async persistNdrEvent(ev) {
+  async persistNdrEvent(ev, { authoritativeLanguage = false } = {}) {
     if (!ev?.ndr_id || !ev?.awb || !ev?.customer?.phone) {
       throw new Error(`Invalid NDR event payload: missing ndr_id, awb, or customer.phone`);
     }
 
     const phoneHash = hashPhone(ev.customer.phone);
+    const { data: existingCustomer } = await this.db
+      .from('customers')
+      .select('id, preferred_language')
+      .eq('phone_hash', phoneHash)
+      .maybeSingle();
+
+    const incomingPref = ev.customer.preferred_language || null;
+    const resolvedPreferredLanguage =
+      existingCustomer?.preferred_language && !authoritativeLanguage
+        ? existingCustomer.preferred_language
+        : incomingPref || existingCustomer?.preferred_language || null;
+
     const { data: customer, error: custErr } = await this.db
       .from('customers')
       .upsert(
@@ -23,7 +35,7 @@ export class TmsSyncService {
           phone_encrypted: encryptPhone(ev.customer.phone),
           phone_masked: maskPhone(ev.customer.phone),
           name: ev.customer.name || 'Customer',
-          preferred_language: ev.customer.preferred_language || null,
+          preferred_language: resolvedPreferredLanguage,
           updated_at: new Date().toISOString(),
         },
         { onConflict: 'phone_hash' }

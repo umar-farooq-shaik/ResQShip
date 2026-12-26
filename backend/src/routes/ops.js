@@ -58,7 +58,7 @@ export function createOpsRouter({
         const { data: batch, error: caseErr } = await db
           .from('recovery_cases')
           .select(
-            'state, outcome, human_takeover, estimated_ai_cost_inr, sla_due_at, resolved_at, ndr_events(reason_code), shipments(customers(preferred_language))'
+            'state, outcome, human_takeover, estimated_ai_cost_inr, sla_due_at, resolved_at, ndr_events(reason_code), shipments(customers(preferred_language)), conversations(detected_language)'
           )
           .range(from, from + PAGE_SIZE - 1);
         if (caseErr) throw caseErr;
@@ -101,7 +101,10 @@ export function createOpsRouter({
         const reason = r.ndr_events?.reason_code || 'UNKNOWN';
         reasonDistribution[reason] = (reasonDistribution[reason] || 0) + 1;
 
-        const lang = r.shipments?.customers?.preferred_language || 'unspecified';
+        const convLang = Array.isArray(r.conversations)
+          ? r.conversations[0]?.detected_language
+          : r.conversations?.detected_language;
+        const lang = convLang || r.shipments?.customers?.preferred_language || 'unspecified';
         languageDistribution[lang] = (languageDistribution[lang] || 0) + 1;
       }
 
@@ -156,7 +159,7 @@ export function createOpsRouter({
       let query = db
         .from('recovery_cases')
         .select(
-          'id, state, outcome, reminders_sent, human_takeover, estimated_ai_cost_inr, sla_due_at, resolved_at, created_at, updated_at, ndr_events!inner(ndr_id, reason_code, attempt_no, attempted_at, courier_remark), shipments!inner(id, awb, brand, payment_mode, cod_amount, tms_status, current_address, customers!inner(name, phone_masked, preferred_language, opted_out))',
+          'id, state, outcome, reminders_sent, human_takeover, estimated_ai_cost_inr, sla_due_at, resolved_at, created_at, updated_at, conversations(detected_language), ndr_events!inner(ndr_id, reason_code, attempt_no, attempted_at, courier_remark), shipments!inner(id, awb, brand, payment_mode, cod_amount, tms_status, current_address, customers!inner(name, phone_masked, preferred_language, opted_out))',
           { count: 'exact' }
         )
         .order('created_at', { ascending: false })
@@ -175,31 +178,41 @@ export function createOpsRouter({
       const { data, count, error } = await query;
       if (error) throw error;
 
-      const items = (data || []).map((row) => ({
-        id: row.id,
-        state: row.state,
-        outcome: row.outcome,
-        reminders_sent: row.reminders_sent,
-        human_takeover: row.human_takeover,
-        estimated_ai_cost_inr: row.estimated_ai_cost_inr,
-        sla_due_at: row.sla_due_at,
-        resolved_at: row.resolved_at,
-        ndr_id: row.ndr_events?.ndr_id,
-        reason_code: row.ndr_events?.reason_code,
-        attempt_no: row.ndr_events?.attempt_no,
-        attempted_at: row.ndr_events?.attempted_at,
-        courier_remark: row.ndr_events?.courier_remark,
-        awb: row.shipments?.awb,
-        brand: row.shipments?.brand,
-        payment_mode: row.shipments?.payment_mode,
-        cod_amount: row.shipments?.cod_amount,
-        city: row.shipments?.current_address?.city || '',
-        pincode: row.shipments?.current_address?.pincode || '',
-        customer_name: row.shipments?.customers?.name || '',
-        phone_masked: row.shipments?.customers?.phone_masked || '****',
-        preferred_language: row.shipments?.customers?.preferred_language || null,
-        opted_out: Boolean(row.shipments?.customers?.opted_out),
-      }));
+      const items = (data || []).map((row) => {
+        const detectedLanguage = Array.isArray(row.conversations)
+          ? row.conversations[0]?.detected_language || null
+          : row.conversations?.detected_language || null;
+        const preferredLanguage = row.shipments?.customers?.preferred_language || null;
+        const effectiveLanguage = detectedLanguage || preferredLanguage;
+
+        return {
+          id: row.id,
+          state: row.state,
+          outcome: row.outcome,
+          reminders_sent: row.reminders_sent,
+          human_takeover: row.human_takeover,
+          estimated_ai_cost_inr: row.estimated_ai_cost_inr,
+          sla_due_at: row.sla_due_at,
+          resolved_at: row.resolved_at,
+          ndr_id: row.ndr_events?.ndr_id,
+          reason_code: row.ndr_events?.reason_code,
+          attempt_no: row.ndr_events?.attempt_no,
+          attempted_at: row.ndr_events?.attempted_at,
+          courier_remark: row.ndr_events?.courier_remark,
+          awb: row.shipments?.awb,
+          brand: row.shipments?.brand,
+          payment_mode: row.shipments?.payment_mode,
+          cod_amount: row.shipments?.cod_amount,
+          city: row.shipments?.current_address?.city || '',
+          pincode: row.shipments?.current_address?.pincode || '',
+          customer_name: row.shipments?.customers?.name || '',
+          phone_masked: row.shipments?.customers?.phone_masked || '****',
+          preferred_language: preferredLanguage,
+          detected_language: detectedLanguage,
+          effective_language: effectiveLanguage,
+          opted_out: Boolean(row.shipments?.customers?.opted_out),
+        };
+      });
 
       res.json({
         ok: true,

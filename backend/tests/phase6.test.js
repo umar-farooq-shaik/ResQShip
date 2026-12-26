@@ -213,4 +213,68 @@ describe('Phase 6 — Backend JWT Verification & RBAC Enforcement', () => {
     expect(audit.body.ok).toBe(true);
     expect(Array.isArray(audit.body.items)).toBe(true);
   });
+
+  it('returns effective_language (conversation.detected_language || customer.preferred_language), closed/all recovery rates, and preserves synthetic cases in totals', async () => {
+    const langDb = makeMockDb({
+      accounts: [{ id: 'u-view', email: 'view@resq.test', full_name: 'Viewer', role: 'viewer' }],
+      cases: [
+        {
+          id: 'rc-hi',
+          state: 'RESCUED',
+          outcome: 'prepaid',
+          human_takeover: false,
+          estimated_ai_cost_inr: 0.06,
+          conversations: [{ detected_language: 'hi' }],
+          ndr_events: { ndr_id: 'NDRS1', reason_code: 'COD_NOT_READY', attempt_no: 1 },
+          shipments: {
+            awb: 'DLVSD9495833',
+            brand: 'Wakefit',
+            payment_mode: 'COD',
+            cod_amount: 399,
+            current_address: { city: 'Pune', pincode: '411001' },
+            customers: { name: 'Synth', phone_masked: '+91******0000', preferred_language: 'hinglish', opted_out: false },
+          },
+        },
+        {
+          id: 'rc-fallback',
+          state: 'NEW',
+          outcome: null,
+          human_takeover: false,
+          estimated_ai_cost_inr: 0,
+          conversations: [],
+          ndr_events: { ndr_id: 'NDR340D1', reason_code: 'ADDRESS_ISSUE', attempt_no: 1 },
+          shipments: {
+            awb: 'DLV340D100001',
+            brand: 'Bewakoof',
+            payment_mode: 'COD',
+            cod_amount: 500,
+            current_address: { city: 'Mumbai', pincode: '400001' },
+            customers: { name: 'Seeded', phone_masked: '+91******1111', preferred_language: 'ta', opted_out: false },
+          },
+        },
+      ],
+    });
+    const langApp = createApp({ db: langDb, authClient });
+
+    const casesRes = await request(langApp)
+      .get('/api/v1/cases')
+      .set('Authorization', 'Bearer tok-view');
+    expect(casesRes.status).toBe(200);
+    expect(casesRes.body.total).toBe(2);
+    const synthItem = casesRes.body.items.find((i) => i.awb === 'DLVSD9495833');
+    const seededItem = casesRes.body.items.find((i) => i.awb === 'DLV340D100001');
+    expect(synthItem.detected_language).toBe('hi');
+    expect(synthItem.effective_language).toBe('hi');
+    expect(seededItem.detected_language).toBeNull();
+    expect(seededItem.effective_language).toBe('ta');
+
+    const summaryRes = await request(langApp)
+      .get('/api/v1/dashboard/summary')
+      .set('Authorization', 'Bearer tok-view');
+    expect(summaryRes.status).toBe(200);
+    expect(summaryRes.body.metrics.totalCases).toBe(2);
+    expect(summaryRes.body.metrics.recoveryRatePct).toBe(100);
+    expect(summaryRes.body.metrics.rtoPreventionRatePct).toBe(50);
+    expect(summaryRes.body.languageDistribution).toEqual({ hi: 1, ta: 1 });
+  });
 });

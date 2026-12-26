@@ -25,6 +25,7 @@ function createSyncDb() {
   return {
     tables,
     from(table) {
+      let filters = [];
       let op = 'select';
       let payload = null;
       let upsertOpts = {};
@@ -33,6 +34,10 @@ function createSyncDb() {
 
       const q = {
         select() {
+          return q;
+        },
+        eq(col, val) {
+          filters.push((r) => r[col] === val);
           return q;
         },
         insert(row) {
@@ -76,7 +81,8 @@ function createSyncDb() {
               rows.push(added);
               return resolve({ data: wantSingle || wantMaybe ? added : [added], error: null });
             }
-            return resolve({ data: rows, error: null });
+            const matched = rows.filter((r) => filters.every((f) => f(r)));
+            return resolve({ data: wantMaybe ? matched[0] || null : matched, error: null });
           } catch (err) {
             if (reject) return reject(err);
             throw err;
