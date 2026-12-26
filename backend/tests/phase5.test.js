@@ -203,6 +203,120 @@ describe('Phase 5 — Messaging Simulator, Confirmation Gate & Write-Back', () =
       provider.sendMessage({ conversationId: 'conv-1', body: 'Hi', optedOut: true })
     ).rejects.toMatchObject({ code: 'OPTED_OUT', statusCode: 403 });
   });
+
+  it('regression: stores detected inbound language (not stale preferred_language) when customer switches to EN', async () => {
+    const db = createMemoryDb({
+      customers: [{ id: 'cust-hi', name: 'Test User', phone_masked: '+91******5678', preferred_language: 'hi', opted_out: false }],
+      shipments: [{ id: 'ship-hi', awb: 'SYNTH-AWB-HI', customer_id: 'cust-hi', brand: 'DemoBrand', payment_mode: 'COD', cod_amount: 349, current_address: { city: 'Pune' }, items: [{ name: 'Item', qty: 1 }] }],
+      ndr_events: [{ id: 'ndr-hi', ndr_id: 'NDR-HI', shipment_id: 'ship-hi', reason_code: 'FUTURE_DELIVERY_REQUESTED', attempt_no: 1 }],
+      recovery_cases: [{ id: 'case-hi', ndr_event_id: 'ndr-hi', shipment_id: 'ship-hi', state: 'NEW', reminders_sent: 0, human_takeover: false, estimated_ai_cost_inr: 0 }],
+    });
+
+    const llm = {
+      generateStructuredDecision: vi.fn(async () => ({
+        decision: {
+          detected_language: 'en',
+          intent: 'redirect',
+          extracted_params: {},
+          requires_confirmation: false,
+          proposed_tool: 'none',
+          customer_reply: 'How can I help reschedule your delivery?',
+        },
+        usage: { promptTokens: 50, outputTokens: 15, estimatedCostInr: 0.005 },
+      })),
+    };
+    const orchestrator = new NdrRescueAgentOrchestrator({
+      llmClient: llm,
+      pincodeService: { checkServiceability: vi.fn() },
+    });
+    const messagingProvider = new SimulatedMessagingProvider({ db });
+    const conversationService = new ConversationService({ db, orchestrator, messagingProvider });
+
+    const res = await conversationService.handleCustomerMessage({
+      caseId: 'case-hi',
+      message: 'Hi, when is my delivery?',
+    });
+
+    expect(res.language).toBe('en');
+    const inbound = db.tables.messages.find((m) => m.sender_type === 'customer');
+    const outbound = db.tables.messages.find((m) => m.sender_type === 'agent');
+    expect(inbound.language).toBe('en');
+    expect(outbound.language).toBe('en');
+    expect(db.tables.conversations[0].detected_language).toBe('en');
+  });
+
+  it('regression: retrying after a failed AI call does not duplicate inbound messages, and client_message_id deduplicates replays while allowing identical text across separate turns', async () => {
+    const db = createMemoryDb({
+      customers: [{ id: 'cust-retry', name: 'Retry User', phone_masked: '+91******9999', preferred_language: 'en', opted_out: false }],
+      shipments: [{ id: 'ship-retry', awb: 'SYNTH-AWB-RETRY', customer_id: 'cust-retry', brand: 'DemoBrand', payment_mode: 'COD', cod_amount: 499, current_address: { city: 'Delhi' }, items: [{ name: 'Item', qty: 1 }] }],
+      ndr_events: [{ id: 'ndr-retry', ndr_id: 'NDR-RETRY', shipment_id: 'ship-retry', reason_code: 'CUSTOMER_NOT_REACHABLE', attempt_no: 1 }],
+      recovery_cases: [{ id: 'case-retry', ndr_event_id: 'ndr-retry', shipment_id: 'ship-retry', state: 'NEW', reminders_sent: 0, human_takeover: false, estimated_ai_cost_inr: 0 }],
+    });
+
+    const llm = {
+      generateStructuredDecision: vi
+        .fn()
+        .mockRejectedValueOnce(Object.assign(new Error('503 UNAVAILABLE'), { statusCode: 503 }))
+        .mockResolvedValue({
+          decision: {
+            detected_language: 'en',
+            intent: 'redirect',
+            extracted_params: {},
+            requires_confirmation: false,
+            proposed_tool: 'none',
+            customer_reply: 'How can I help with your delivery?',
+          },
+          usage: { promptTokens: 40, outputTokens: 12, estimatedCostInr: 0.004 },
+        }),
+    };
+    const orchestrator = new NdrRescueAgentOrchestrator({
+      llmClient: llm,
+      pincodeService: { checkServiceability: vi.fn() },
+    });
+    const messagingProvider = new SimulatedMessagingProvider({ db });
+    const conversationService = new ConversationService({ db, orchestrator, messagingProvider });
+    const authMiddleware = (req, _res, next) => {
+      req.user = { id: 'u-ops', email: 'ops@test.local', role: 'ops_agent' };
+      next();
+    };
+    const app = createApp({ conversationService, db, authMiddleware });
+
+    // 1. Initial call fails with 503 from Gemini -> 0 inbound messages persisted
+    const failRes = await request(app)
+      .post('/api/v1/simulator/customer-reply')
+      .send({ case_id: 'case-retry', message: 'Can I get a refund?', client_message_id: 'msg-uuid-1' });
+    expect(failRes.status).toBe(503);
+    expect(db.tables.messages).toHaveLength(0);
+    expect(db.tables.shipment_timeline_events).toHaveLength(0);
+
+    // 2. Retry with same client_message_id succeeds -> exactly 1 inbound + 1 outbound
+    const okRes = await request(app)
+      .post('/api/v1/simulator/customer-reply')
+      .send({ case_id: 'case-retry', message: 'Can I get a refund?', client_message_id: 'msg-uuid-1' });
+    expect(okRes.status).toBe(200);
+    expect(db.tables.messages.filter((m) => m.sender_type === 'customer')).toHaveLength(1);
+    expect(db.tables.messages.filter((m) => m.sender_type === 'agent')).toHaveLength(1);
+    expect(db.tables.shipment_timeline_events.filter((e) => e.event_type === 'MESSAGE_INBOUND_SIMULATED')).toHaveLength(1);
+
+    // 3. Duplicate replay with same client_message_id is idempotent (no extra DB rows or LLM call)
+    const callsBeforeReplay = llm.generateStructuredDecision.mock.calls.length;
+    const replayRes = await request(app)
+      .post('/api/v1/simulator/customer-reply')
+      .send({ case_id: 'case-retry', message: 'Can I get a refund?', client_message_id: 'msg-uuid-1' });
+    expect(replayRes.status).toBe(200);
+    expect(replayRes.body.outboundMessageId).toBe(okRes.body.outboundMessageId);
+    expect(llm.generateStructuredDecision.mock.calls.length).toBe(callsBeforeReplay);
+    expect(db.tables.messages.filter((m) => m.sender_type === 'customer')).toHaveLength(1);
+
+    // 4. Separate legitimate turn with identical text & new client_message_id is NOT deduplicated
+    const separateRes = await request(app)
+      .post('/api/v1/simulator/customer-reply')
+      .send({ case_id: 'case-retry', message: 'Can I get a refund?', client_message_id: 'msg-uuid-2' });
+    expect(separateRes.status).toBe(200);
+    expect(llm.generateStructuredDecision.mock.calls.length).toBe(callsBeforeReplay + 1);
+    expect(db.tables.messages.filter((m) => m.sender_type === 'customer')).toHaveLength(2);
+    expect(db.tables.messages.filter((m) => m.sender_type === 'agent')).toHaveLength(2);
+  });
 });
 
 describe('Phase 5 — SimulatedVoiceProvider (B1)', () => {

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '../lib/api.js';
@@ -11,6 +11,7 @@ export function ShipmentDetail({ user }) {
 
   const [opsMsg, setOpsMsg] = useState('');
   const [simCustomerMsg, setSimCustomerMsg] = useState('');
+  const simClientMsgIdRef = useRef(null);
   const [actionType, setActionType] = useState('reattempt');
   const [date, setDate] = useState('');
   const [slot, setSlot] = useState('morning');
@@ -47,7 +48,9 @@ export function ShipmentDetail({ user }) {
         method: 'POST',
         body: JSON.stringify({ body: opsMsg }),
       }),
+    onMutate: () => setFeedback(''),
     onSuccess: () => {
+      setFeedback('');
       setOpsMsg('');
       refresh();
     },
@@ -55,12 +58,26 @@ export function ShipmentDetail({ user }) {
   });
 
   const simReplyMut = useMutation({
-    mutationFn: () =>
-      apiFetch('/simulator/customer-reply', {
+    mutationFn: () => {
+      if (!simClientMsgIdRef.current) {
+        simClientMsgIdRef.current =
+          typeof crypto !== 'undefined' && crypto.randomUUID
+            ? crypto.randomUUID()
+            : `sim-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      }
+      return apiFetch('/simulator/customer-reply', {
         method: 'POST',
-        body: JSON.stringify({ case_id: data.recoveryCase.id, message: simCustomerMsg }),
-      }),
+        body: JSON.stringify({
+          case_id: data.recoveryCase.id,
+          message: simCustomerMsg,
+          client_message_id: simClientMsgIdRef.current,
+        }),
+      });
+    },
+    onMutate: () => setFeedback(''),
     onSuccess: () => {
+      setFeedback('');
+      simClientMsgIdRef.current = null;
       setSimCustomerMsg('');
       refresh();
     },
@@ -173,7 +190,10 @@ export function ShipmentDetail({ user }) {
               <div className="flex gap-2">
                 <input
                   value={simCustomerMsg}
-                  onChange={(e) => setSimCustomerMsg(e.target.value)}
+                  onChange={(e) => {
+                    simClientMsgIdRef.current = null;
+                    setSimCustomerMsg(e.target.value);
+                  }}
                   placeholder="Simulate customer WhatsApp reply..."
                   className="flex-1 rounded border border-slate-300 px-2.5 py-1.5 text-xs"
                 />

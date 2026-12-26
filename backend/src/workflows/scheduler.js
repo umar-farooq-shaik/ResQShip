@@ -114,19 +114,37 @@ export class RecoveryScheduler {
             remindersSent++;
           } else if (c.state === 'REMINDER_SENT' && c.reminders_sent >= 1) {
             const queuedCase = transitionCase(c, 'VOICE_QUEUED', { now });
-            await this.db
+            const { data: claimedVoice } = await this.db
               .from('recovery_cases')
               .update({ state: queuedCase.state, next_action_at: null, updated_at: nowIso })
               .eq('id', c.id)
-              .eq('state', 'REMINDER_SENT');
+              .eq('state', 'REMINDER_SENT')
+              .select('id')
+              .maybeSingle();
+
+            if (!claimedVoice) continue;
 
             if (this.voiceProvider) {
-              await this.voiceProvider.initiateCall({
-                caseRecord: queuedCase,
-                shipmentId: c.shipments?.id,
-                optedOut: Boolean(customer.opted_out),
-                now,
-              });
+              try {
+                await this.voiceProvider.initiateCall({
+                  caseRecord: queuedCase,
+                  shipmentId: c.shipments?.id,
+                  optedOut: Boolean(customer.opted_out),
+                  now,
+                });
+              } catch (voiceErr) {
+                // Roll back claim only if still in VOICE_QUEUED so the case is never stranded
+                await this.db
+                  .from('recovery_cases')
+                  .update({
+                    state: 'REMINDER_SENT',
+                    next_action_at: nowIso,
+                    updated_at: nowIso,
+                  })
+                  .eq('id', c.id)
+                  .eq('state', 'VOICE_QUEUED');
+                throw voiceErr;
+              }
             }
             voiceTriggered++;
           }

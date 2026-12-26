@@ -5,6 +5,7 @@ import { maskPhone } from '../utils/crypto.js';
 const customerReplySchema = z.object({
   case_id: z.string().min(1),
   message: z.string().min(1).max(2000),
+  client_message_id: z.string().min(1).max(128).optional(),
 });
 
 export function createSimulatorRouter({ conversationService, db = null } = {}) {
@@ -27,9 +28,12 @@ export function createSimulatorRouter({ conversationService, db = null } = {}) {
           error: { code: 'SIMULATOR_UNAVAILABLE', message: 'Conversation service not configured.' },
         });
       }
+      const clientMessageId =
+        parsed.data.client_message_id || req.get('idempotency-key') || null;
       const result = await conversationService.handleCustomerMessage({
         caseId: parsed.data.case_id,
         message: parsed.data.message,
+        clientMessageId,
       });
       return res.status(200).json({
         ok: true,

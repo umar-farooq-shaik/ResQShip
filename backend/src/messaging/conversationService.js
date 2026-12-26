@@ -1,5 +1,5 @@
 import { redactForLog, redactToolPayload } from '../agent/redactor.js';
-import { resolveInitialLanguage } from '../agent/language.js';
+import { resolveInitialLanguage, detectLanguage } from '../agent/language.js';
 
 /**
  * Coordinates simulated WhatsApp-style customer conversations with:
@@ -14,6 +14,8 @@ export class ConversationService {
     this.messagingProvider = messagingProvider;
     // In-memory pending confirmation cache keyed by caseId (DB also stores agent_actions)
     this.pendingActions = new Map();
+    // In-memory idempotency cache for completed inbound turns keyed by `${caseId}:${clientMessageId}`
+    this.processedClientMessages = new Map();
   }
 
   async _getOrCreateConversation(caseId, fallbackLang = 'en') {
@@ -41,8 +43,13 @@ export class ConversationService {
     return created;
   }
 
-  async handleCustomerMessage({ caseId, message }) {
+  async handleCustomerMessage({ caseId, message, clientMessageId = null }) {
     if (!this.db) throw new Error('Database client is required for ConversationService');
+
+    const dedupeKey = clientMessageId ? `${caseId}:${clientMessageId}` : null;
+    if (dedupeKey && this.processedClientMessages.has(dedupeKey)) {
+      return this.processedClientMessages.get(dedupeKey);
+    }
 
     const { data: caseRow, error: caseErr } = await this.db
       .from('recovery_cases')
@@ -74,24 +81,7 @@ export class ConversationService {
       storedAddress: shipment.current_address || null,
     });
 
-    // Persist inbound customer message
-    await this.db.from('messages').insert({
-      conversation_id: conv.id,
-      sender_type: 'customer',
-      body: message,
-      body_redacted: customerBodyRedacted,
-      language: conv.detected_language,
-      is_simulated: true,
-    });
-
-    await this.db.from('shipment_timeline_events').insert({
-      shipment_id: shipment.id,
-      case_id: caseId,
-      event_type: 'MESSAGE_INBOUND_SIMULATED',
-      actor: 'customer',
-      summary: '[SIMULATED] Inbound customer message received',
-      metadata: { channel: this.messagingProvider.channel, is_simulated: true },
-    });
+    const inboundLanguage = detectLanguage(message, conv.detected_language);
 
     // Ensure case is in an active state before calling orchestrator
     const activeCase = {
@@ -110,6 +100,30 @@ export class ConversationService {
       customerMessage: message,
       pendingAction,
       conversationLanguage: conv.detected_language,
+    });
+
+    // Persist inbound customer message only after AI/orchestrator processing succeeds
+    // so retrying a failed AI response never creates duplicate inbound messages.
+    await this.db.from('messages').insert({
+      conversation_id: conv.id,
+      sender_type: 'customer',
+      body: message,
+      body_redacted: customerBodyRedacted,
+      language: inboundLanguage,
+      is_simulated: true,
+    });
+
+    await this.db.from('shipment_timeline_events').insert({
+      shipment_id: shipment.id,
+      case_id: caseId,
+      event_type: 'MESSAGE_INBOUND_SIMULATED',
+      actor: 'customer',
+      summary: '[SIMULATED] Inbound customer message received',
+      metadata: {
+        channel: this.messagingProvider.channel,
+        is_simulated: true,
+        ...(clientMessageId ? { client_message_id: clientMessageId } : {}),
+      },
     });
 
     if (turn.pendingAction) {
@@ -180,7 +194,7 @@ export class ConversationService {
       });
     }
 
-    return {
+    const result = {
       caseId,
       conversationId: conv.id,
       channel: this.messagingProvider.channel,
@@ -197,5 +211,11 @@ export class ConversationService {
       toolTrace: turn.toolTrace,
       estimatedCostInr: turn.usage?.estimatedCostInr || 0,
     };
+
+    if (dedupeKey) {
+      this.processedClientMessages.set(dedupeKey, result);
+    }
+
+    return result;
   }
 }
