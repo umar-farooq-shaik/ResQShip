@@ -49,9 +49,13 @@ describe('P2.1 Foundation & Security Constraints', () => {
 
   it('frontend contains zero references to SUPABASE_SERVICE_ROLE_KEY or TMS_API_KEY', () => {
     const feDir = path.resolve(__dirname, '../../frontend/src');
-    const files = fs.readdirSync(feDir);
-    for (const f of files) {
-      const content = fs.readFileSync(path.join(feDir, f), 'utf8');
+    const walk = (dir) =>
+      fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? walk(full) : [full];
+      });
+    for (const file of walk(feDir)) {
+      const content = fs.readFileSync(file, 'utf8');
       expect(content).not.toContain('SUPABASE_SERVICE_ROLE_KEY');
       expect(content).not.toContain('TMS_API_KEY');
     }

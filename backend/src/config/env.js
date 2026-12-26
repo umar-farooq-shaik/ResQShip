@@ -17,10 +17,13 @@ const envSchema = z.object({
   TMS_API_KEY: z.string().optional().default(''),
   TMS_WEBHOOK_SECRET: z.string().optional().default(''),
   GEMINI_API_KEY: z.string().optional().default(''),
-  PII_ENCRYPTION_KEY: z
-    .string()
-    .length(64)
-    .default('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'),
+  PII_ENCRYPTION_KEY: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z
+      .string()
+      .length(64)
+      .default('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef')
+  ),
 });
 
 export const env = envSchema.parse(process.env);
