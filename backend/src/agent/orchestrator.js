@@ -62,20 +62,26 @@ function extractReattemptFallback(text, now = new Date()) {
 
   const todayIst = formatIstDate(now);
   let date = '';
+  let hasExplicitDateCue = false;
   const isoMatch = clean.match(/\b(\d{4}-\d{2}-\d{2})\b/);
   if (isoMatch) {
     date = isoMatch[1];
+    hasExplicitDateCue = true;
   } else if (/(\bday\s+after\s+tomorrow\b|\bparso\b|परसों|परसो|நாளை\s*மறுநாள்)/i.test(clean)) {
     date = addDaysToIsoDate(todayIst, 2);
+    hasExplicitDateCue = true;
   } else if (/(\btomorrow\b|\bkal\b|कल|நாளை)/i.test(clean)) {
     date = addDaysToIsoDate(todayIst, 1);
+    hasExplicitDateCue = true;
   } else if (/(\btoday\b|\baaj\b|आज|இன்று)/i.test(clean)) {
     date = todayIst;
+    hasExplicitDateCue = true;
   } else {
     const dayMonthMatch = clean.match(
       /\b(\d{1,2})\s*(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|जनवरी|फ़रवरी|फरवरी|मार्च|अप्रैल|मई|जून|जुलाई|अगस्त|सितंबर|सितम्बर|अक्टूबर|नवंबर|नवम्बर|दिसंबर|दिसम्बर)(?=$|[\s,.;!?।])/i
     );
     if (dayMonthMatch) {
+      hasExplicitDateCue = true;
       const targetDay = String(Number(dayMonthMatch[1])).padStart(2, '0');
       const targetMonth = MONTH_NAME_TO_NUM[dayMonthMatch[2].toLowerCase()];
       if (targetMonth) {
@@ -96,7 +102,7 @@ function extractReattemptFallback(text, now = new Date()) {
     slot = 'evening';
   }
 
-  return { date, slot };
+  return { date, slot, hasExplicitDateCue };
 }
 
 export class NdrRescueAgentOrchestrator {
@@ -426,7 +432,9 @@ export class NdrRescueAgentOrchestrator {
         (fallbackReattempt.date || fallbackReattempt.slot)
     );
     const effectiveIntent =
-      (decision.intent === 'provide_info' || decision.intent === 'confirm') &&
+      (decision.intent === 'provide_info' ||
+        decision.intent === 'confirm' ||
+        decision.intent === 'redirect') &&
       !hasAddressParams &&
       (hasLlmReattemptParams || hasCompleteFallbackReattempt || isCorrectingPendingReattempt)
         ? 'reattempt'
@@ -484,7 +492,11 @@ export class NdrRescueAgentOrchestrator {
             ? addDaysToIsoDate(formatIstDate(this.nowFn()), params.day_offset)
             : '') ||
           fallbackReattempt.date ||
-          (pendingPayload && (params.slot || fallbackReattempt.slot) ? pendingPayload.date : '');
+          (!fallbackReattempt.hasExplicitDateCue &&
+          pendingPayload &&
+          (params.slot || fallbackReattempt.slot)
+            ? pendingPayload.date
+            : '');
         const resolvedSlot =
           params.slot ||
           fallbackReattempt.slot ||

@@ -551,10 +551,10 @@ describe('Automated Evaluation Endpoints (/api/eval/conversations)', () => {
       .send({ awb: 'EVAL-AWB-HI', tms_api_key: 'eval-tms-key-123' });
     const convId = start.body.conversation_id;
 
-    // 1. Clarification turn in Hindi
+    // 1. Clarification turn in Hindi (no date/slot provided yet)
     const t1 = await request(app)
       .post(`/api/eval/conversations/${convId}/messages`)
-      .send({ text: 'कल सुबह डिलीवरी दोबारा कर दें।' });
+      .send({ text: 'डिलीवरी दोबारा कर दें।' });
     expect(t1.status).toBe(200);
     expect(t1.body.messages[0].text).toMatch(/[\u0900-\u097F]/);
     expect(clients[0].postReattempt).not.toHaveBeenCalled();
@@ -874,5 +874,210 @@ describe('Automated Evaluation Endpoints (/api/eval/conversations)', () => {
       .send({ text: 'हाँ' });
     expect(dup.status).toBe(200);
     expect(clients[0].postReattempt).toHaveBeenCalledTimes(1);
+  });
+
+  it('reproduces production redirect bug: "28 दिसंबर सुबह" classified by Gemini as redirect still sets pendingAction so "हाँ" executes 1 TMS write', async () => {
+    const sundayNow = new Date('2026-12-27T11:11:00.000Z'); // Sun 2026-12-27 16:41 IST
+    const clients = [];
+    const evalLlmClient = {
+      generateStructuredDecision: vi
+        .fn()
+        // Turn 1: Gemini returns intent="redirect" even though it asks to confirm 2026-12-28 morning
+        .mockResolvedValueOnce({
+          decision: {
+            detected_language: 'hi',
+            intent: 'redirect',
+            extracted_params: {},
+            requires_confirmation: true,
+            proposed_tool: 'none',
+            customer_reply:
+              "कृपया अपने ऑर्डर की पुनः डिलीवरी के लिए 2026-12-28 को सुबह (morning) स्लॉट की पुष्टि करने के लिए 'हाँ' कहें।",
+          },
+          usage: { promptTokens: 40, outputTokens: 20, estimatedCostInr: 0.004 },
+        })
+        // Turn 2: If Section 2 were skipped, Gemini would return a generic greeting
+        .mockResolvedValueOnce({
+          decision: {
+            detected_language: 'hi',
+            intent: 'redirect',
+            extracted_params: {},
+            requires_confirmation: false,
+            proposed_tool: 'none',
+            customer_reply: 'नमस्ते! क्या आप डिलीवरी सुबह या शाम को चाहते हैं?',
+          },
+          usage: { promptTokens: 30, outputTokens: 15, estimatedCostInr: 0.003 },
+        }),
+    };
+
+    const app = createApp({
+      enableEvalApi: true,
+      evalLlmClient,
+      evalTmsClientFactory: (key) => {
+        const c = makeFakeTmsClient(key, { shipments });
+        clients.push(c);
+        return c;
+      },
+      nowFn: () => sundayNow,
+    });
+
+    // Separate HTTP request 1: start conversation
+    const start = await request(app)
+      .post('/api/eval/conversations')
+      .send({ awb: 'EVAL-AWB-HI', tms_api_key: 'eval-tms-key-123' });
+    expect(start.status).toBe(200);
+    const convId = start.body.conversation_id;
+
+    // Separate HTTP request 2: customer sends "28 दिसंबर सुबह" -> 0 writes, sets pendingAction
+    const t1 = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: '28 दिसंबर सुबह' });
+    expect(t1.status).toBe(200);
+    expect(t1.body.messages[0].text).toContain('2026-12-28');
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+
+    // Separate HTTP request 3: customer sends "हाँ" -> executes exactly 1 TMS reattempt write
+    const t2 = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'हाँ' });
+    expect(t2.status).toBe(200);
+    expect(t2.body.messages[0].text).toContain('पुष्टि मिल गई है');
+    expect(clients[0].postReattempt).toHaveBeenCalledTimes(1);
+    expect(clients[0].writes[0].payload).toMatchObject({ date: '2026-12-28', slot: 'morning' });
+
+    // Separate HTTP request 4: duplicate "हाँ" -> 0 additional writes
+    const t3 = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'हाँ' });
+    expect(t3.status).toBe(200);
+    expect(clients[0].postReattempt).toHaveBeenCalledTimes(1);
+  });
+
+  it('address redirect safety: address message classified as redirect with address params is not promoted to reattempt', async () => {
+    const sundayNow = new Date('2026-12-27T11:11:00.000Z');
+    const clients = [];
+    const evalLlmClient = {
+      generateStructuredDecision: vi.fn(async () => ({
+        decision: {
+          detected_language: 'en',
+          intent: 'redirect',
+          extracted_params: {
+            line1: 'Flat 302, Shanti Apartments',
+            landmark: 'SBI ATM',
+            pincode: '411021',
+          },
+          requires_confirmation: false,
+          proposed_tool: 'none',
+          customer_reply: 'Please confirm if you want to update your delivery address.',
+        },
+        usage: { promptTokens: 30, outputTokens: 15, estimatedCostInr: 0.003 },
+      })),
+    };
+
+    const app = createApp({
+      enableEvalApi: true,
+      evalLlmClient,
+      evalTmsClientFactory: (key) => {
+        const c = makeFakeTmsClient(key, { shipments });
+        clients.push(c);
+        return c;
+      },
+      nowFn: () => sundayNow,
+    });
+
+    const start = await request(app)
+      .post('/api/eval/conversations')
+      .send({ awb: 'EVAL-AWB-EN', tms_api_key: 'eval-tms-key-123' });
+
+    const res = await request(app)
+      .post(`/api/eval/conversations/${start.body.conversation_id}/messages`)
+      .send({ text: 'Please deliver tomorrow morning to Flat 302, Shanti Apartments, 411021' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.messages[0].text).toBe('Please confirm if you want to update your delivery address.');
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+  });
+
+  it('invalid explicit date safety: during AWAITING_CONFIRMATION, an explicit out-of-range date clears pending date and does not write', async () => {
+    const sundayNow = new Date('2026-12-27T11:11:00.000Z');
+    const clients = [];
+    const evalLlmClient = {
+      generateStructuredDecision: vi
+        .fn()
+        // Turn 1: propose valid reattempt 2026-12-28 morning
+        .mockResolvedValueOnce({
+          decision: {
+            detected_language: 'en',
+            intent: 'reattempt',
+            extracted_params: { date: '2026-12-28', slot: 'morning' },
+            requires_confirmation: true,
+            proposed_tool: 'propose_reattempt',
+            customer_reply: 'Please confirm 2026-12-28 morning.',
+          },
+          usage: { promptTokens: 30, outputTokens: 15, estimatedCostInr: 0.003 },
+        })
+        // Turn 2: customer provides explicitly invalid date (2026-12-31 morning); LLM omits params
+        .mockResolvedValueOnce({
+          decision: {
+            detected_language: 'en',
+            intent: 'reattempt',
+            extracted_params: {},
+            requires_confirmation: true,
+            proposed_tool: 'propose_reattempt',
+            customer_reply: 'Let me check that date.',
+          },
+          usage: { promptTokens: 30, outputTokens: 15, estimatedCostInr: 0.003 },
+        })
+        // Turn 3: customer sends "Yes" after invalid date cleared pendingAction
+        .mockResolvedValueOnce({
+          decision: {
+            detected_language: 'en',
+            intent: 'confirm',
+            extracted_params: {},
+            requires_confirmation: false,
+            proposed_tool: 'none',
+            customer_reply: 'Confirmed.',
+          },
+          usage: { promptTokens: 20, outputTokens: 10, estimatedCostInr: 0.002 },
+        }),
+    };
+
+    const app = createApp({
+      enableEvalApi: true,
+      evalLlmClient,
+      evalTmsClientFactory: (key) => {
+        const c = makeFakeTmsClient(key, { shipments });
+        clients.push(c);
+        return c;
+      },
+      nowFn: () => sundayNow,
+    });
+
+    const start = await request(app)
+      .post('/api/eval/conversations')
+      .send({ awb: 'EVAL-AWB-EN', tms_api_key: 'eval-tms-key-123' });
+    const convId = start.body.conversation_id;
+
+    // 1. Valid proposal -> AWAITING_CONFIRMATION
+    const t1 = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'Tomorrow morning please' });
+    expect(t1.status).toBe(200);
+    expect(t1.body.messages[0].text).toContain('2026-12-28');
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+
+    // 2. Explicit out-of-range date -> must NOT reuse 2026-12-28 or write
+    const t2 = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'Actually 2026-12-31 morning' });
+    expect(t2.status).toBe(200);
+    expect(t2.body.messages[0].text).toContain('within today to +3 days');
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+
+    // 3. Sending "Yes" after invalid date must NOT execute old 2026-12-28 pending action
+    const t3 = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'Yes' });
+    expect(t3.status).toBe(200);
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
   });
 });
