@@ -587,4 +587,135 @@ describe('Automated Evaluation Endpoints (/api/eval/conversations)', () => {
     expect(clients[0].postReattempt).toHaveBeenCalledTimes(1);
     expect(clients[0].writes[0].payload).toMatchObject({ date: '2026-12-28', slot: 'morning' });
   });
+
+  it('failed TMS write or unverified shipment state never returns a success message, and LLM confirm without pendingAction cannot fake success', async () => {
+    const sundayNow = new Date('2026-12-27T06:30:00.000Z');
+    const clients = [];
+    const evalLlmClient = {
+      generateStructuredDecision: vi.fn(async ({ prompt }) => {
+        const msg = JSON.parse(prompt).latest_customer_message || '';
+        if (msg === 'हाँ') {
+          return {
+            decision: {
+              detected_language: 'hi',
+              intent: 'confirm',
+              extracted_params: {},
+              requires_confirmation: false,
+              proposed_tool: 'none',
+              customer_reply: 'आपकी डिलीवरी 2026-12-28 morning के लिए शेड्यूल कर दी गई है।',
+            },
+            usage: { promptTokens: 30, outputTokens: 10, estimatedCostInr: 0.003 },
+          };
+        }
+        return {
+          decision: {
+            detected_language: 'hi',
+            intent: 'reattempt',
+            extracted_params: { day_offset: 1, slot: 'morning' },
+            requires_confirmation: true,
+            proposed_tool: 'propose_reattempt',
+            customer_reply: 'क्या आप 2026-12-28 morning की पुष्टि करते हैं?',
+          },
+          usage: { promptTokens: 30, outputTokens: 10, estimatedCostInr: 0.003 },
+        };
+      }),
+    };
+
+    const app = createApp({
+      enableEvalApi: true,
+      evalLlmClient,
+      evalTmsClientFactory: (key) => {
+        const c = makeFakeTmsClient(key, { shipments });
+        // Simulate TMS write failing (500) and GET still returning NDR / next_attempt: null
+        c.postReattempt = vi.fn(async () => {
+          throw new TmsError('TMS write failed', { status: 500, code: 'TMS_UPSTREAM_5XX' });
+        });
+        c.getShipment = vi.fn(async (awb) => ({
+          awb,
+          status: 'NDR',
+          next_attempt: null,
+        }));
+        clients.push(c);
+        return c;
+      },
+      nowFn: () => sundayNow,
+    });
+
+    // 1. If LLM returns intent="confirm" when no pendingAction exists, never return hallucinated scheduling success
+    const sNoPending = await request(app)
+      .post('/api/eval/conversations')
+      .send({ awb: 'EVAL-AWB-HI', tms_api_key: 'eval-tms-key-123' });
+    const fakeConfirm = await request(app)
+      .post(`/api/eval/conversations/${sNoPending.body.conversation_id}/messages`)
+      .send({ text: 'हाँ' });
+    expect(fakeConfirm.status).toBe(200);
+    expect(fakeConfirm.body.messages[0].text).not.toContain('शेड्यूल कर दी गई है');
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+
+    // 2. When pendingAction exists and TMS write fails, return truthful Hindi failure (never claim success)
+    const sFail = await request(app)
+      .post('/api/eval/conversations')
+      .send({ awb: 'EVAL-AWB-HI', tms_api_key: 'eval-tms-key-123' });
+    const failConvId = sFail.body.conversation_id;
+
+    await request(app)
+      .post(`/api/eval/conversations/${failConvId}/messages`)
+      .send({ text: 'कल सुबह डिलीवरी कर दें' });
+
+    const confirmFail = await request(app)
+      .post(`/api/eval/conversations/${failConvId}/messages`)
+      .send({ text: 'हाँ' });
+    expect(confirmFail.status).toBe(200);
+    expect(confirmFail.body.messages[0].text).toMatch(/[\u0900-\u097F]/);
+    expect(confirmFail.body.messages[0].text).toContain('दर्ज नहीं हो सका');
+    expect(confirmFail.body.messages[0].text).not.toContain('दर्ज कर दिया गया है');
+  });
+
+  it('unverified 200 TMS response (getShipment still NDR/next_attempt null) is rejected and never claims success', async () => {
+    const sundayNow = new Date('2026-12-27T06:30:00.000Z');
+    const clients = [];
+    const evalLlmClient = {
+      generateStructuredDecision: vi.fn(async () => ({
+        decision: {
+          detected_language: 'hi',
+          intent: 'reattempt',
+          extracted_params: { day_offset: 1, slot: 'morning' },
+          requires_confirmation: true,
+          proposed_tool: 'propose_reattempt',
+          customer_reply: 'क्या आप 2026-12-28 morning की पुष्टि करते हैं?',
+        },
+        usage: { promptTokens: 30, outputTokens: 10, estimatedCostInr: 0.003 },
+      })),
+    };
+
+    const app = createApp({
+      enableEvalApi: true,
+      evalLlmClient,
+      evalTmsClientFactory: (key) => {
+        const c = makeFakeTmsClient(key, { shipments });
+        // POST returns 200 without updated next_attempt, and GET confirms TMS is still NDR
+        c.postReattempt = vi.fn(async () => ({ ok: true }));
+        c.getShipment = vi.fn(async (awb) => ({ awb, status: 'NDR', next_attempt: null }));
+        clients.push(c);
+        return c;
+      },
+      nowFn: () => sundayNow,
+    });
+
+    const start = await request(app)
+      .post('/api/eval/conversations')
+      .send({ awb: 'EVAL-AWB-HI', tms_api_key: 'eval-tms-key-123' });
+    const convId = start.body.conversation_id;
+
+    await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'कल सुबह डिलीवरी कर दें' });
+
+    const confirmRes = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'हाँ' });
+    expect(confirmRes.status).toBe(200);
+    expect(confirmRes.body.messages[0].text).toContain('दर्ज नहीं हो सका');
+    expect(clients[0].getShipment).toHaveBeenCalledTimes(2); // 1 on start, 1 on post-write verification
+  });
 });

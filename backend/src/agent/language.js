@@ -212,6 +212,20 @@ export function getAlreadyCompletedReply(language = 'en') {
   }
 }
 
+export function getWriteFailedReply(language = 'en') {
+  const lang = resolveInitialLanguage(language);
+  switch (lang) {
+    case 'hi':
+      return 'क्षमा करें, अभी TMS में आपका डिलीवरी अपडेट दर्ज नहीं हो सका। कृपया थोड़ी देर बाद फिर प्रयास करें या हमारी सपोर्ट टीम से बात करें।';
+    case 'hinglish':
+      return 'Maaf kijiye, abhi TMS mein aapka delivery update save nahi ho paya. Kripya thodi der baad dobara try karein ya hamari support team se baat karein.';
+    case 'ta':
+      return 'மன்னிக்கவும், இப்போது TMS-இல் உங்கள் டெலிவரி புதுப்பிப்பை பதிவு செய்ய முடியவில்லை. சிறிது நேரம் கழித்து மீண்டும் முயற்சிக்கவும்.';
+    default:
+      return 'Sorry, I could not complete your delivery update in the TMS right now. Please try again shortly or contact our support team.';
+  }
+}
+
 export function getInitialOutreachTemplate({ language, brand, awb, codAmount }) {
   const lang = resolveInitialLanguage(language);
   const amount = `₹${codAmount ?? 0}`;

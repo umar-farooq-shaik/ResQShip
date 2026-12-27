@@ -26,7 +26,7 @@ export function isWriteReflectedInShipment(shipment, actionType, payload) {
         shipment.address?.pincode === payload.pincode
       );
     case 'prepaid':
-      return String(shipment.payment_mode).toUpperCase() === 'PREPAID';
+      return String(shipment.payment_mode || '').toUpperCase().startsWith('PREPAID');
     case 'opt_out':
       return shipment.opted_out === true;
     case 'rto':
@@ -86,10 +86,25 @@ export class TmsWriteBackService {
       if (actionType === 'rto') response = await this.tmsClient.postRto(awb, payload, idempotencyKey);
       if (actionType === 'opt_out') response = await this.tmsClient.postOptOut(awb, idempotencyKey);
 
+      let verifiedResponse = response;
+      if (
+        !isWriteReflectedInShipment(response, actionType, payload) &&
+        typeof this.tmsClient.getShipment === 'function'
+      ) {
+        const latestShipment = await this.tmsClient.getShipment(awb);
+        if (!isWriteReflectedInShipment(latestShipment, actionType, payload)) {
+          const err = new Error(`TMS write for ${actionType} was not reflected on shipment ${awb}.`);
+          err.statusCode = 502;
+          err.code = 'WRITE_NOT_REFLECTED';
+          throw err;
+        }
+        verifiedResponse = latestShipment;
+      }
+
       if (this.db) {
         await this.db
           .from('tms_write_logs')
-          .update({ status: 'success', response_status: 200, response_body: response, updated_at: new Date().toISOString() })
+          .update({ status: 'success', response_status: 200, response_body: verifiedResponse, updated_at: new Date().toISOString() })
           .eq('idempotency_key', idempotencyKey);
 
         if (shipmentId) {
@@ -104,10 +119,10 @@ export class TmsWriteBackService {
         }
       }
 
-      return { status: 'success', idempotencyKey, response, deduped: false };
+      return { status: 'success', idempotencyKey, response: verifiedResponse, deduped: false };
     } catch (err) {
       // Lost-successful-write reconciliation on 5xx / network timeout
-      if (err.statusCode >= 500) {
+      if (err.statusCode >= 500 && err.code !== 'WRITE_NOT_REFLECTED') {
         try {
           const shipment = await this.tmsClient.getShipment(awb);
           if (isWriteReflectedInShipment(shipment, actionType, payload)) {

@@ -23,6 +23,7 @@ import {
   getReattemptClarificationReply,
   getNegativeConfirmationReply,
   getAlreadyCompletedReply,
+  getWriteFailedReply,
   getSafeReply,
 } from './language.js';
 import { createAgentTools } from './tools.js';
@@ -250,14 +251,47 @@ export class NdrRescueAgentOrchestrator {
       caseRecord.state === 'AWAITING_CONFIRMATION' &&
       isConfirmationMessage(customerMessage)
     ) {
-      const writeRes = await this.tools.execute_confirmed_writeback({
-        caseId: caseRecord.id,
-        shipmentId: shipment?.id,
-        awb: shipment?.awb || ndrEvent?.awb,
-        actionType: pendingAction.actionType,
-        payload: pendingAction.payload,
-        confirmed: true,
-      });
+      let writeRes = null;
+      let writeError = null;
+      try {
+        writeRes = await this.tools.execute_confirmed_writeback({
+          caseId: caseRecord.id,
+          shipmentId: shipment?.id,
+          awb: shipment?.awb || ndrEvent?.awb,
+          actionType: pendingAction.actionType,
+          payload: pendingAction.payload,
+          confirmed: true,
+        });
+      } catch (err) {
+        writeError = err;
+      }
+
+      const writeSucceeded =
+        !writeError &&
+        Boolean(writeRes?.executed) &&
+        (writeRes.status === 'success' || writeRes.status === 'reconciled');
+
+      if (!writeSucceeded) {
+        return {
+          intent: pendingAction.outcome || pendingAction.actionType,
+          language: detectedLang,
+          reply: getWriteFailedReply(detectedLang),
+          logRedactedInput,
+          pendingAction,
+          executedWriteBack: writeRes,
+          caseRecord,
+          toolTrace: [
+            {
+              tool: 'execute_confirmed_writeback',
+              input: redactToolPayload({ actionType: pendingAction.actionType, payload: pendingAction.payload }),
+              output: writeError
+                ? { executed: false, error: writeError.code || 'WRITE_FAILED', message: writeError.message }
+                : redactToolPayload(writeRes || { executed: false }),
+            },
+          ],
+          usage: { promptTokens: 0, outputTokens: 0, estimatedCostInr: 0 },
+        };
+      }
 
       const pendingState = transitionCase(caseRecord, 'WRITEBACK_PENDING', {
         confirmed: true,
@@ -565,6 +599,24 @@ export class NdrRescueAgentOrchestrator {
           now: this.nowFn(),
         });
         nextPending = null;
+        break;
+      }
+
+      case 'confirm': {
+        if (pendingAction?.actionType === 'reattempt' && caseRecord.state === 'AWAITING_CONFIRMATION') {
+          reply = getReattemptConfirmationReply(
+            lang,
+            pendingAction.payload.date,
+            pendingAction.payload.slot
+          );
+        } else {
+          // Never allow an unverified LLM 'confirm' reply to claim a TMS write occurred
+          reply = getReattemptClarificationReply(lang, {
+            allowedDates: getAllowedReattemptDates(this.nowFn()),
+            missingDate: true,
+            missingSlot: true,
+          });
+        }
         break;
       }
 
