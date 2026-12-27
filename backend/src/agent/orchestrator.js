@@ -194,6 +194,94 @@ export class NdrRescueAgentOrchestrator {
     };
   }
 
+  async _executePendingWriteBack({
+    caseRecord,
+    shipment,
+    ndrEvent,
+    pendingAction,
+    detectedLang,
+    logRedactedInput,
+    usage = { promptTokens: 0, outputTokens: 0, estimatedCostInr: 0 },
+  }) {
+    let writeRes = null;
+    let writeError = null;
+    try {
+      writeRes = await this.tools.execute_confirmed_writeback({
+        caseId: caseRecord.id,
+        shipmentId: shipment?.id,
+        awb: shipment?.awb || ndrEvent?.awb,
+        actionType: pendingAction.actionType,
+        payload: pendingAction.payload,
+        confirmed: true,
+      });
+    } catch (err) {
+      writeError = err;
+    }
+
+    const writeSucceeded =
+      !writeError &&
+      Boolean(writeRes?.executed) &&
+      (writeRes.status === 'success' || writeRes.status === 'reconciled');
+
+    if (!writeSucceeded) {
+      return {
+        intent: pendingAction.outcome || pendingAction.actionType,
+        language: detectedLang,
+        reply: getWriteFailedReply(detectedLang),
+        logRedactedInput,
+        pendingAction,
+        executedWriteBack: writeRes,
+        caseRecord,
+        toolTrace: [
+          {
+            tool: 'execute_confirmed_writeback',
+            input: redactToolPayload({ actionType: pendingAction.actionType, payload: pendingAction.payload }),
+            output: writeError
+              ? { executed: false, error: writeError.code || 'WRITE_FAILED', message: writeError.message }
+              : redactToolPayload(writeRes || { executed: false }),
+          },
+        ],
+        usage,
+      };
+    }
+
+    const pendingState = transitionCase(caseRecord, 'WRITEBACK_PENDING', {
+      confirmed: true,
+      outcome: pendingAction.outcome || pendingAction.actionType,
+      now: this.nowFn(),
+    });
+    const finalState = pendingAction.actionType === 'rto' ? 'CONFIRMED_RTO' : 'RESCUED';
+    const updated = transitionCase(pendingState, finalState, {
+      outcome: pendingAction.outcome || pendingAction.actionType,
+      now: this.nowFn(),
+    });
+
+    return {
+      intent: pendingAction.outcome || pendingAction.actionType,
+      language: detectedLang,
+      reply:
+        detectedLang === 'hi'
+          ? 'धन्यवाद! आपकी पुष्टि मिल गई है और अपडेट दर्ज कर दिया गया है।'
+          : detectedLang === 'hinglish'
+            ? 'Dhanyawad! Aapki confirmation mil gayi hai aur update ho gaya hai.'
+            : detectedLang === 'ta'
+              ? 'நன்றி! உங்கள் உறுதிப்படுத்தல் பெறப்பட்டது; புதுப்பிப்பு செய்யப்பட்டது.'
+              : 'Thank you! Your request has been confirmed and updated.',
+      logRedactedInput,
+      pendingAction: null,
+      executedWriteBack: writeRes,
+      caseRecord: updated,
+      toolTrace: [
+        {
+          tool: 'execute_confirmed_writeback',
+          input: redactToolPayload({ actionType: pendingAction.actionType, payload: pendingAction.payload }),
+          output: redactToolPayload(writeRes),
+        },
+      ],
+      usage,
+    };
+  }
+
   /**
    * Processes one inbound customer turn through:
    * Phase 3 STOP check -> Language detection -> PII-safe Gemini -> Tool loop -> Phase 3 guards -> Log redaction.
@@ -251,83 +339,14 @@ export class NdrRescueAgentOrchestrator {
       caseRecord.state === 'AWAITING_CONFIRMATION' &&
       isConfirmationMessage(customerMessage)
     ) {
-      let writeRes = null;
-      let writeError = null;
-      try {
-        writeRes = await this.tools.execute_confirmed_writeback({
-          caseId: caseRecord.id,
-          shipmentId: shipment?.id,
-          awb: shipment?.awb || ndrEvent?.awb,
-          actionType: pendingAction.actionType,
-          payload: pendingAction.payload,
-          confirmed: true,
-        });
-      } catch (err) {
-        writeError = err;
-      }
-
-      const writeSucceeded =
-        !writeError &&
-        Boolean(writeRes?.executed) &&
-        (writeRes.status === 'success' || writeRes.status === 'reconciled');
-
-      if (!writeSucceeded) {
-        return {
-          intent: pendingAction.outcome || pendingAction.actionType,
-          language: detectedLang,
-          reply: getWriteFailedReply(detectedLang),
-          logRedactedInput,
-          pendingAction,
-          executedWriteBack: writeRes,
-          caseRecord,
-          toolTrace: [
-            {
-              tool: 'execute_confirmed_writeback',
-              input: redactToolPayload({ actionType: pendingAction.actionType, payload: pendingAction.payload }),
-              output: writeError
-                ? { executed: false, error: writeError.code || 'WRITE_FAILED', message: writeError.message }
-                : redactToolPayload(writeRes || { executed: false }),
-            },
-          ],
-          usage: { promptTokens: 0, outputTokens: 0, estimatedCostInr: 0 },
-        };
-      }
-
-      const pendingState = transitionCase(caseRecord, 'WRITEBACK_PENDING', {
-        confirmed: true,
-        outcome: pendingAction.outcome || pendingAction.actionType,
-        now: this.nowFn(),
-      });
-      const finalState = pendingAction.actionType === 'rto' ? 'CONFIRMED_RTO' : 'RESCUED';
-      const updated = transitionCase(pendingState, finalState, {
-        outcome: pendingAction.outcome || pendingAction.actionType,
-        now: this.nowFn(),
-      });
-
-      return {
-        intent: pendingAction.outcome || pendingAction.actionType,
-        language: detectedLang,
-        reply:
-          detectedLang === 'hi'
-            ? 'धन्यवाद! आपकी पुष्टि मिल गई है और अपडेट दर्ज कर दिया गया है।'
-            : detectedLang === 'hinglish'
-              ? 'Dhanyawad! Aapki confirmation mil gayi hai aur update ho gaya hai.'
-              : detectedLang === 'ta'
-                ? 'நன்றி! உங்கள் உறுதிப்படுத்தல் பெறப்பட்டது; புதுப்பிப்பு செய்யப்பட்டது.'
-                : 'Thank you! Your request has been confirmed and updated.',
+      return this._executePendingWriteBack({
+        caseRecord,
+        shipment,
+        ndrEvent,
+        pendingAction,
+        detectedLang,
         logRedactedInput,
-        pendingAction: null,
-        executedWriteBack: writeRes,
-        caseRecord: updated,
-        toolTrace: [
-          {
-            tool: 'execute_confirmed_writeback',
-            input: redactToolPayload({ actionType: pendingAction.actionType, payload: pendingAction.payload }),
-            output: redactToolPayload(writeRes),
-          },
-        ],
-        usage: { promptTokens: 0, outputTokens: 0, estimatedCostInr: 0 },
-      };
+      });
     }
 
     // 2b. Terminal cases (already RESCUED / CONFIRMED_RTO) should not re-open or duplicate TMS writes
@@ -604,11 +623,21 @@ export class NdrRescueAgentOrchestrator {
 
       case 'confirm': {
         if (pendingAction?.actionType === 'reattempt' && caseRecord.state === 'AWAITING_CONFIRMATION') {
+          // Never execute TMS write-back from LLM intent alone; require deterministic affirmative confirmation.
           reply = getReattemptConfirmationReply(
             lang,
             pendingAction.payload.date,
             pendingAction.payload.slot
           );
+        } else if (pendingAction && caseRecord.state === 'AWAITING_CONFIRMATION') {
+          reply =
+            lang === 'hi'
+              ? 'कृपया पुष्टि करने के लिए "हाँ" या बदलने के लिए "नहीं" लिखें।'
+              : lang === 'hinglish'
+                ? 'Kripya confirm karne ke liye "Haan" ya badalne ke liye "Nahi" likhein.'
+                : lang === 'ta'
+                  ? 'உறுதிப்படுத்த "ஆம்" அல்லது மாற்ற "இல்லை" என பதிலளிக்கவும்.'
+                  : 'Please reply "Yes" to confirm or "No" to change.';
         } else {
           // Never allow an unverified LLM 'confirm' reply to claim a TMS write occurred
           reply = getReattemptClarificationReply(lang, {

@@ -718,4 +718,161 @@ describe('Automated Evaluation Endpoints (/api/eval/conversations)', () => {
     expect(confirmRes.body.messages[0].text).toContain('दर्ज नहीं हो सका');
     expect(clients[0].getShipment).toHaveBeenCalledTimes(2); // 1 on start, 1 on post-write verification
   });
+
+  it('reproduces live Hindi flow ("28 दिसंबर सुबह" -> "हाँ" with invisible/quoted normalization & duplicate idempotency)', async () => {
+    const sundayNow = new Date('2026-12-27T06:30:00.000Z');
+    const clients = [];
+    const evalLlmClient = {
+      generateStructuredDecision: vi.fn(async () => ({
+        decision: {
+          detected_language: 'hi',
+          intent: 'reattempt',
+          extracted_params: { date: '2026-12-28', slot: 'morning' },
+          requires_confirmation: true,
+          proposed_tool: 'propose_reattempt',
+          customer_reply:
+            'क्या आप 2026-12-28 को morning (सुबह) स्लॉट में पुनः डिलीवरी की पुष्टि करते हैं? कृपया "हाँ" या "नहीं" में बताएं।',
+        },
+        usage: { promptTokens: 35, outputTokens: 15, estimatedCostInr: 0.004 },
+      })),
+    };
+
+    const app = createApp({
+      enableEvalApi: true,
+      evalLlmClient,
+      evalTmsClientFactory: (key) => {
+        const c = makeFakeTmsClient(key, { shipments });
+        clients.push(c);
+        return c;
+      },
+      nowFn: () => sundayNow,
+    });
+
+    const start = await request(app)
+      .post('/api/eval/conversations')
+      .send({ awb: 'EVAL-AWB-HI', tms_api_key: 'eval-tms-key-123' });
+    const convId = start.body.conversation_id;
+
+    const t1 = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: '28 दिसंबर सुबह' });
+    expect(t1.status).toBe(200);
+    expect(t1.body.messages[0].text).toContain('2026-12-28');
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+
+    // Send "हाँ" with zero-width space to verify normalization executes write-back once
+    const t2 = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: '\u200Bहाँ' });
+    expect(t2.status).toBe(200);
+    expect(t2.body.messages[0].text).toContain('पुष्टि मिल गई है');
+    expect(clients[0].postReattempt).toHaveBeenCalledTimes(1);
+    expect(clients[0].writes[0].payload).toMatchObject({ date: '2026-12-28', slot: 'morning' });
+
+    // Duplicate affirmative "हाँ" does not trigger another TMS write
+    const t3 = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'हाँ' });
+    expect(t3.status).toBe(200);
+    expect(clients[0].postReattempt).toHaveBeenCalledTimes(1);
+  });
+
+  it('safety: LLM intent="confirm" on unrelated or ambiguous message during AWAITING_CONFIRMATION never triggers TMS write; valid "हाँ" writes once', async () => {
+    const sundayNow = new Date('2026-12-27T06:30:00.000Z');
+    const clients = [];
+    const evalLlmClient = {
+      generateStructuredDecision: vi
+        .fn()
+        // Turn 1: propose reattempt
+        .mockResolvedValueOnce({
+          decision: {
+            detected_language: 'hi',
+            intent: 'reattempt',
+            extracted_params: { date: '2026-12-28', slot: 'morning' },
+            requires_confirmation: true,
+            proposed_tool: 'propose_reattempt',
+            customer_reply:
+              'क्या आप 2026-12-28 को morning (सुबह) स्लॉट में पुनः डिलीवरी की पुष्टि करते हैं?',
+          },
+          usage: { promptTokens: 30, outputTokens: 15, estimatedCostInr: 0.003 },
+        })
+        // Turn 2: unrelated message ("Thanks" / "What is my order status?") misclassified by LLM as confirm
+        .mockResolvedValueOnce({
+          decision: {
+            detected_language: 'hi',
+            intent: 'confirm',
+            extracted_params: {},
+            requires_confirmation: false,
+            proposed_tool: 'none',
+            customer_reply: 'आपकी डिलीवरी तय हो गई है।',
+          },
+          usage: { promptTokens: 30, outputTokens: 15, estimatedCostInr: 0.003 },
+        })
+        // Turn 3: ambiguous message ("maybe") misclassified by LLM as confirm
+        .mockResolvedValueOnce({
+          decision: {
+            detected_language: 'hi',
+            intent: 'confirm',
+            extracted_params: {},
+            requires_confirmation: false,
+            proposed_tool: 'none',
+            customer_reply: 'आपकी डिलीवरी तय हो गई है।',
+          },
+          usage: { promptTokens: 30, outputTokens: 15, estimatedCostInr: 0.003 },
+        }),
+    };
+
+    const app = createApp({
+      enableEvalApi: true,
+      evalLlmClient,
+      evalTmsClientFactory: (key) => {
+        const c = makeFakeTmsClient(key, { shipments });
+        clients.push(c);
+        return c;
+      },
+      nowFn: () => sundayNow,
+    });
+
+    const start = await request(app)
+      .post('/api/eval/conversations')
+      .send({ awb: 'EVAL-AWB-HI', tms_api_key: 'eval-tms-key-123' });
+    const convId = start.body.conversation_id;
+
+    // 1. Propose reattempt -> AWAITING_CONFIRMATION, 0 writes
+    await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: '28 दिसंबर सुबह' });
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+
+    // 2. Unrelated message classified by Gemini as confirm -> 0 writes, re-prompts confirmation
+    const unrelated = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'What is my order status?' });
+    expect(unrelated.status).toBe(200);
+    expect(unrelated.body.messages[0].text).toContain('2026-12-28');
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+
+    // 3. Ambiguous message classified by Gemini as confirm -> 0 writes, re-prompts confirmation
+    const ambiguous = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'maybe' });
+    expect(ambiguous.status).toBe(200);
+    expect(ambiguous.body.messages[0].text).toContain('2026-12-28');
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+
+    // 4. Explicit Hindi "हाँ" -> executes exactly 1 write
+    const ok = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'हाँ' });
+    expect(ok.status).toBe(200);
+    expect(ok.body.messages[0].text).toContain('पुष्टि मिल गई है');
+    expect(clients[0].postReattempt).toHaveBeenCalledTimes(1);
+
+    // 5. Duplicate "हाँ" -> 0 additional writes
+    const dup = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'हाँ' });
+    expect(dup.status).toBe(200);
+    expect(clients[0].postReattempt).toHaveBeenCalledTimes(1);
+  });
 });

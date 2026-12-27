@@ -90,8 +90,17 @@ const CONFIRM_PATTERNS = [
   /^\s*(ஆம்|சரி|ஆம்,?\s*சரி|உறுதி|சரிதான்)\s*[.!]*\s*$/,
 ];
 
+function normalizeInputText(text) {
+  return String(text || '')
+    .normalize('NFC')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .trim()
+    .replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
+    .trim();
+}
+
 export function isConfirmationMessage(text) {
-  const clean = String(text || '').trim();
+  const clean = normalizeInputText(text);
   if (!clean) return false;
   return CONFIRM_PATTERNS.some((re) => re.test(clean));
 }
@@ -104,7 +113,7 @@ const NEGATIVE_CONFIRM_PATTERNS = [
 ];
 
 export function isNegativeConfirmationMessage(text) {
-  const clean = String(text || '').trim();
+  const clean = normalizeInputText(text);
   if (!clean) return false;
   return NEGATIVE_CONFIRM_PATTERNS.some((re) => re.test(clean));
 }
