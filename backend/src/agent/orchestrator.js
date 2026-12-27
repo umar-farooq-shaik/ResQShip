@@ -18,6 +18,7 @@ import {
   resolveInitialLanguage,
   isConfirmationMessage,
   isNegativeConfirmationMessage,
+  isReplyInExpectedLanguage,
   getReattemptConfirmationReply,
   getReattemptClarificationReply,
   getNegativeConfirmationReply,
@@ -451,7 +452,7 @@ export class NdrRescueAgentOrchestrator {
             caseRecord.state === 'AWAITING_CONFIRMATION'
               ? caseRecord
               : transitionCase(caseRecord, 'AWAITING_CONFIRMATION', { now: this.nowFn() });
-          if (!reply.includes(check.date)) {
+          if (!reply.includes(check.date) || !isReplyInExpectedLanguage(reply, lang)) {
             reply = getReattemptConfirmationReply(lang, check.date, check.slot);
           }
         }

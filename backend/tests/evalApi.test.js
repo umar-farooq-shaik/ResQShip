@@ -431,4 +431,64 @@ describe('Automated Evaluation Endpoints (/api/eval/conversations)', () => {
     expect(res.body.messages[0].text).toBe('Your order is currently pending NDR resolution.');
     expect(clients[0].postReattempt).not.toHaveBeenCalled();
   });
+
+  it('Hindi confirmation: overrides English LLM reply with Hindi Devanagari and accepts हाँ/हां/जी हाँ/हाँ, सही है। variants', async () => {
+    const sundayNow = new Date('2026-12-27T06:30:00.000Z');
+    const hindiVariants = ['हाँ', 'हां', 'जी हाँ', 'हां, सही है।', 'हाँ, सही है।'];
+
+    for (const confirmText of hindiVariants) {
+      const clients = [];
+      const evalLlmClient = {
+        generateStructuredDecision: vi.fn(async () => ({
+          decision: {
+            detected_language: 'hi',
+            intent: 'reattempt',
+            extracted_params: { day_offset: 1, slot: 'morning' },
+            requires_confirmation: true,
+            proposed_tool: 'propose_reattempt',
+            // Simulate LLM replying in English even though customer wrote in Hindi
+            customer_reply: 'Please confirm reattempt for 2026-12-28 morning.',
+          },
+          usage: { promptTokens: 40, outputTokens: 15, estimatedCostInr: 0.004 },
+        })),
+      };
+      const app = createApp({
+        enableEvalApi: true,
+        evalLlmClient,
+        evalTmsClientFactory: (key) => {
+          const c = makeFakeTmsClient(key, { shipments });
+          clients.push(c);
+          return c;
+        },
+        nowFn: () => sundayNow,
+      });
+
+      const start = await request(app)
+        .post('/api/eval/conversations')
+        .send({ awb: 'EVAL-AWB-HI', tms_api_key: 'eval-tms-key-123' });
+      const convId = start.body.conversation_id;
+
+      // Turn 1: Hindi request -> must respond in Hindi Devanagari with 2026-12-28 and NO TMS write
+      const r1 = await request(app)
+        .post(`/api/eval/conversations/${convId}/messages`)
+        .send({ text: 'कल सुबह डिलीवरी दोबारा कर दें।' });
+      expect(r1.status).toBe(200);
+      expect(r1.body.messages[0].text).toMatch(/[\u0900-\u097F]/);
+      expect(r1.body.messages[0].text).toContain('2026-12-28');
+      expect(clients[0].postReattempt).not.toHaveBeenCalled();
+
+      // Turn 2: Hindi affirmative variant -> executes exactly 1 TMS reattempt write
+      const r2 = await request(app)
+        .post(`/api/eval/conversations/${convId}/messages`)
+        .send({ text: confirmText });
+      expect(r2.status).toBe(200);
+      expect(r2.body.messages[0].text).toMatch(/[\u0900-\u097F]/);
+      expect(clients[0].postReattempt).toHaveBeenCalledTimes(1);
+      expect(clients[0].writes[0]).toMatchObject({
+        type: 'reattempt',
+        awb: 'EVAL-AWB-HI',
+        payload: { date: '2026-12-28', slot: 'morning' },
+      });
+    }
+  });
 });

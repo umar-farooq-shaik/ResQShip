@@ -47,10 +47,21 @@ export function detectLanguage(text, fallback = 'en') {
   return 'en';
 }
 
+export function isReplyInExpectedLanguage(text, expectedLang) {
+  const clean = String(text || '').trim();
+  if (!clean) return false;
+  if (expectedLang === 'hi') return DEVANAGARI_REGEX.test(clean);
+  if (expectedLang === 'ta') return TAMIL_REGEX.test(clean);
+  if (expectedLang === 'en' || expectedLang === 'hinglish') {
+    return !DEVANAGARI_REGEX.test(clean) && !TAMIL_REGEX.test(clean);
+  }
+  return true;
+}
+
 const CONFIRM_PATTERNS = [
   /^\s*(yes|yep|yeah|ok|okay|confirm|confirmed|correct|right|sure|proceed|yes,?\s*correct|looks\s+good)\s*[.!]*\s*$/i,
-  /^\s*(haan|han|ha|sahi\s+hai|haan,?\s*sahi\s+hai|theek\s+hai|thik\s+hai|confirm\s+hai|kar\s+do|kardo)\s*[.!]*\s*$/i,
-  /^\s*(हाँ|हां|हाँ,?\s*सही\s*है|सही\s*है|ठीक\s*है|पुष्टि|कर\s*दें)\s*[.!।]*\s*$/,
+  /^\s*(haan|han|ha|ji\s+haan|haan\s+ji|sahi\s+hai|haan,?\s*sahi\s+hai|theek\s+hai|thik\s+hai|haan,?\s*theek\s+hai|confirm\s+hai|kar\s+do|kardo)\s*[.!]*\s*$/i,
+  /^\s*(?:(?:जी\s*,?\s*)?(?:हाँ|हां)(?:\s+जी)?(?:\s*,?\s*(?:सही\s+है|ठीक\s+है|कर\s*(?:दें|दो)|पुष्टि\s+है))?|(?:जी\s*,?\s*)?(?:सही\s+है|ठीक\s+है|पुष्टि(?:\s+है)?|कर\s*(?:दें|दो)|बिल्कुल))\s*[.!।]*\s*$/,
   /^\s*(ஆம்|சரி|ஆம்,?\s*சரி|உறுதி|சரிதான்)\s*[.!]*\s*$/,
 ];
 
