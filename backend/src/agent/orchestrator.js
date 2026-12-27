@@ -1,11 +1,12 @@
 import {
   formatIstDate,
   addDaysToIsoDate,
+  getAllowedReattemptDates,
   evaluateOptOut,
   filterNoPromise,
   canSendReminder,
 } from '../engine/rules.js';
-import { transitionCase } from '../engine/stateMachine.js';
+import { transitionCase, TERMINAL_STATES } from '../engine/stateMachine.js';
 import {
   redactForLlmInput,
   redactForLog,
@@ -16,6 +17,11 @@ import {
   detectLanguage,
   resolveInitialLanguage,
   isConfirmationMessage,
+  isNegativeConfirmationMessage,
+  getReattemptConfirmationReply,
+  getReattemptClarificationReply,
+  getNegativeConfirmationReply,
+  getAlreadyCompletedReply,
   getSafeReply,
 } from './language.js';
 import { createAgentTools } from './tools.js';
@@ -33,6 +39,35 @@ function extractLandmarkFallback(text) {
   return '';
 }
 
+function extractReattemptFallback(text, now = new Date()) {
+  const clean = String(text || '').trim();
+  if (!clean) return { date: '', slot: '' };
+
+  const todayIst = formatIstDate(now);
+  let date = '';
+  const isoMatch = clean.match(/\b(\d{4}-\d{2}-\d{2})\b/);
+  if (isoMatch) {
+    date = isoMatch[1];
+  } else if (/(\bday\s+after\s+tomorrow\b|\bparso\b|परसों|परसो|நாளை\s*மறுநாள்)/i.test(clean)) {
+    date = addDaysToIsoDate(todayIst, 2);
+  } else if (/(\btomorrow\b|\bkal\b|कल|நாளை)/i.test(clean)) {
+    date = addDaysToIsoDate(todayIst, 1);
+  } else if (/(\btoday\b|\baaj\b|आज|இன்று)/i.test(clean)) {
+    date = todayIst;
+  }
+
+  let slot = '';
+  if (/(\bmorning\b|\bsubah\b|\bsavera\b|सुबह|सवेरे|प्रातः|காலை)/i.test(clean)) {
+    slot = 'morning';
+  } else if (/(\bafternoon\b|\bdopahar\b|दोपहर|மதியம்)/i.test(clean)) {
+    slot = 'afternoon';
+  } else if (/(\bevening\b|\bshaam\b|\bsham\b|शाम|सांय|மாலை)/i.test(clean)) {
+    slot = 'evening';
+  }
+
+  return { date, slot };
+}
+
 export class NdrRescueAgentOrchestrator {
   constructor({ llmClient, pincodeService, writeBackService = null, nowFn = () => new Date() } = {}) {
     this.llmClient = llmClient;
@@ -42,6 +77,7 @@ export class NdrRescueAgentOrchestrator {
 
   _buildSystemInstruction(context, language, pendingAction) {
     const todayIst = formatIstDate(this.nowFn());
+    const allowedDates = getAllowedReattemptDates(this.nowFn());
     const brandCfg = getBrandConfig(context?.brand);
     return [
       'You are ResQShip, a logistics NDR recovery assistant for Dellivery.',
@@ -49,7 +85,8 @@ export class NdrRescueAgentOrchestrator {
       'RULES:',
       '- Never invent shipment details. Use ONLY the provided shipment context.',
       '- Never promise refunds, discounts, cashback, or free delivery.',
-      '- Re-attempt dates: today to +3 days IST, NO Sundays. Slots: morning, afternoon, evening.',
+      `- Re-attempt dates: today to +3 days IST, NO Sundays. Today (IST): ${todayIst}. Allowed dates: ${allowedDates.join(', ')}. Slots: morning, afternoon, evening.`,
+      '- When customer requests a re-attempt (e.g., tomorrow morning / कल सुबह / kal subah), set intent="reattempt", proposed_tool="propose_reattempt", extracted_params.day_offset (or extracted_params.date YYYY-MM-DD), and extracted_params.slot, and repeat the exact date and slot when asking for confirmation.',
       '- Address updates require extracted_params.line1 (house/flat no), extracted_params.landmark (extract separately from near/opposite/behind/ke paas), and extracted_params.pincode (6-digit).',
       '- Always ask for explicit customer confirmation before executing a TMS write-back.',
       '- If customer says STOP / opt-out, set intent="opt_out" and proposed_tool="trigger_opt_out".',
@@ -59,7 +96,7 @@ export class NdrRescueAgentOrchestrator {
       '- If customer insists they never ordered or refuses, set intent="rto" and proposed_tool="propose_rto".',
       '- If COD_NOT_READY, offer prepaid switch (intent="prepaid", proposed_tool="propose_prepaid_switch").',
       `- Brand tone (${brandCfg.brand}): ${brandCfg.tone}. Allowed actions: ${brandCfg.allowedActions.join(', ')}.`,
-      `- Today (IST): ${todayIst}. Respond in language="${language}" preserving native script (hi=Devanagari, ta=Tamil, hinglish=Roman Hindi, en=English).`,
+      `- Respond in language="${language}" preserving native script (hi=Devanagari, ta=Tamil, hinglish=Roman Hindi, en=English).`,
       `Shipment context (non-PII): ${JSON.stringify(context)}`,
       pendingAction ? `Pending action awaiting confirmation: ${JSON.stringify(redactToolPayload(pendingAction))}` : '',
     ]
@@ -229,6 +266,41 @@ export class NdrRescueAgentOrchestrator {
       };
     }
 
+    // 2b. Terminal cases (already RESCUED / CONFIRMED_RTO) should not re-open or duplicate TMS writes
+    if (TERMINAL_STATES.includes(caseRecord.state)) {
+      return {
+        intent: caseRecord.outcome || 'redirect',
+        language: detectedLang,
+        reply: caseRecord.state === 'OPTED_OUT' ? null : getAlreadyCompletedReply(detectedLang),
+        logRedactedInput,
+        pendingAction: null,
+        executedWriteBack: null,
+        caseRecord,
+        toolTrace: [],
+        usage: { promptTokens: 0, outputTokens: 0, estimatedCostInr: 0 },
+      };
+    }
+
+    // 2c. Deterministic negative confirmation clears pending action without touching TMS
+    if (
+      pendingAction &&
+      caseRecord.state === 'AWAITING_CONFIRMATION' &&
+      isNegativeConfirmationMessage(customerMessage)
+    ) {
+      const resetCase = transitionCase(caseRecord, 'AWAITING_CUSTOMER', { now: this.nowFn() });
+      return {
+        intent: 'redirect',
+        language: detectedLang,
+        reply: getNegativeConfirmationReply(detectedLang),
+        logRedactedInput,
+        pendingAction: null,
+        executedWriteBack: null,
+        caseRecord: resetCase,
+        toolTrace: [],
+        usage: { promptTokens: 0, outputTokens: 0, estimatedCostInr: 0 },
+      };
+    }
+
     // 3. Call Gemini with strictly non-PII shipment context
     const safeContext = sanitizeShipmentContext(shipment, ndrEvent);
     const systemInstruction = this._buildSystemInstruction(safeContext, detectedLang, pendingAction);
@@ -240,13 +312,45 @@ export class NdrRescueAgentOrchestrator {
 
     const lang = resolveInitialLanguage(detectedLang || decision.detected_language);
     let reply = decision.customer_reply || '';
+    const llmPromiseCheck = filterNoPromise(reply);
+    if (!llmPromiseCheck.allowed) {
+      return {
+        intent: 'no_promise',
+        language: lang,
+        reply: getSafeReply('no_promise', lang),
+        logRedactedInput,
+        pendingAction: null,
+        executedWriteBack: null,
+        caseRecord,
+        toolTrace: [],
+        usage,
+        noPromiseBlocked: true,
+      };
+    }
+
     let nextPending = pendingAction;
     let updatedCase = caseRecord;
     const toolTrace = [];
     const params = decision.extracted_params || {};
+    const fallbackReattempt = extractReattemptFallback(customerMessage, this.nowFn());
+    const hasAddressParams = Boolean(params.line1 || params.pincode);
+    const hasLlmReattemptParams = Boolean(
+      params.date || Number.isInteger(params.day_offset) || params.slot
+    );
+    const hasCompleteFallbackReattempt = Boolean(fallbackReattempt.date && fallbackReattempt.slot);
+    const isCorrectingPendingReattempt = Boolean(
+      pendingAction?.actionType === 'reattempt' &&
+        (fallbackReattempt.date || fallbackReattempt.slot)
+    );
+    const effectiveIntent =
+      (decision.intent === 'provide_info' || decision.intent === 'confirm') &&
+      !hasAddressParams &&
+      (hasLlmReattemptParams || hasCompleteFallbackReattempt || isCorrectingPendingReattempt)
+        ? 'reattempt'
+        : decision.intent;
 
     // 4. Deterministic tool execution for each of the 9 gold actions
-    switch (decision.intent) {
+    switch (effectiveIntent) {
       case 'opt_out': {
         const res = await this.tools.trigger_opt_out({
           caseId: caseRecord.id,
@@ -278,27 +382,65 @@ export class NdrRescueAgentOrchestrator {
       }
 
       case 'redirect': {
-        // Keep case awaiting customer
+        if (pendingAction?.actionType === 'reattempt' && caseRecord.state === 'AWAITING_CONFIRMATION') {
+          reply = getReattemptConfirmationReply(
+            lang,
+            pendingAction.payload.date,
+            pendingAction.payload.slot
+          );
+        }
         break;
       }
 
       case 'reattempt': {
+        const pendingPayload =
+          pendingAction?.actionType === 'reattempt' ? pendingAction.payload : null;
         const resolvedDate =
           params.date ||
           (Number.isInteger(params.day_offset)
             ? addDaysToIsoDate(formatIstDate(this.nowFn()), params.day_offset)
+            : '') ||
+          fallbackReattempt.date ||
+          (pendingPayload && (params.slot || fallbackReattempt.slot) ? pendingPayload.date : '');
+        const resolvedSlot =
+          params.slot ||
+          fallbackReattempt.slot ||
+          (pendingPayload && (params.date || Number.isInteger(params.day_offset) || fallbackReattempt.date)
+            ? pendingPayload.slot
             : '');
+
         const check = await this.tools.propose_reattempt({
           date: resolvedDate,
-          slot: params.slot,
+          slot: resolvedSlot,
         });
-        toolTrace.push({ tool: 'propose_reattempt', input: { date: resolvedDate, slot: params.slot }, output: check });
+        toolTrace.push({
+          tool: 'propose_reattempt',
+          input: { date: resolvedDate, slot: resolvedSlot },
+          output: check,
+        });
         if (!check.valid) {
           const sunErr = check.errors.find((e) => e.code === 'SUNDAY_NOT_ALLOWED');
+          const rangeErr = check.errors.find((e) => e.code === 'DATE_OUT_OF_RANGE');
+          const missingDate = check.errors.some((e) => e.code === 'INVALID_DATE_FORMAT');
+          const missingSlot = check.errors.some((e) => e.code === 'INVALID_SLOT');
           if (sunErr) {
             reply = getSafeReply('sunday_rejected', lang, sunErr.suggestion);
+          } else if (rangeErr) {
+            reply = getReattemptClarificationReply(lang, {
+              outOfRange: true,
+              allowedDates: check.allowedDates,
+            });
+          } else {
+            reply = getReattemptClarificationReply(lang, {
+              allowedDates: check.allowedDates,
+              missingDate,
+              missingSlot,
+            });
           }
           nextPending = null;
+          if (updatedCase.state === 'AWAITING_CONFIRMATION') {
+            updatedCase = transitionCase(updatedCase, 'AWAITING_CUSTOMER', { now: this.nowFn() });
+          }
         } else {
           nextPending = {
             actionType: 'reattempt',
@@ -309,6 +451,9 @@ export class NdrRescueAgentOrchestrator {
             caseRecord.state === 'AWAITING_CONFIRMATION'
               ? caseRecord
               : transitionCase(caseRecord, 'AWAITING_CONFIRMATION', { now: this.nowFn() });
+          if (!reply.includes(check.date)) {
+            reply = getReattemptConfirmationReply(lang, check.date, check.slot);
+          }
         }
         break;
       }
@@ -393,8 +538,16 @@ export class NdrRescueAgentOrchestrator {
         break;
       }
 
-      default:
+      default: {
+        if (pendingAction?.actionType === 'reattempt' && caseRecord.state === 'AWAITING_CONFIRMATION') {
+          reply = getReattemptConfirmationReply(
+            lang,
+            pendingAction.payload.date,
+            pendingAction.payload.slot
+          );
+        }
         break;
+      }
     }
 
     // 5. Phase 3 no-promise post-check on outbound AI reply
@@ -404,7 +557,7 @@ export class NdrRescueAgentOrchestrator {
     }
 
     return {
-      intent: decision.intent,
+      intent: effectiveIntent,
       language: lang,
       reply,
       logRedactedInput,

@@ -60,6 +60,122 @@ export function isConfirmationMessage(text) {
   return CONFIRM_PATTERNS.some((re) => re.test(clean));
 }
 
+const NEGATIVE_CONFIRM_PATTERNS = [
+  /^\s*(no|nope|nah|cancel|wrong|not\s+this|don'?t)\s*[.!]*\s*$/i,
+  /^\s*(nahi|nahin|nhi|galat|mat\s+karo|cancel\s+karo)\s*[.!]*\s*$/i,
+  /^\s*(नहीं|नही|गलत|मत\s*करो|रद्द\s*करो)\s*[.!।]*\s*$/,
+  /^\s*(இல்லை|வேண்டாம்|தவறு)\s*[.!]*\s*$/,
+];
+
+export function isNegativeConfirmationMessage(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return false;
+  return NEGATIVE_CONFIRM_PATTERNS.some((re) => re.test(clean));
+}
+
+const SLOT_LABELS = {
+  morning: { en: 'morning', hinglish: 'morning (subah)', hi: 'morning (सुबह)', ta: 'morning (காலை)' },
+  afternoon: { en: 'afternoon', hinglish: 'afternoon (dopahar)', hi: 'afternoon (दोपहर)', ta: 'afternoon (மதியம்)' },
+  evening: { en: 'evening', hinglish: 'evening (shaam)', hi: 'evening (शाम)', ta: 'evening (மாலை)' },
+};
+
+export function getReattemptConfirmationReply(language = 'en', date = '', slot = '') {
+  const lang = resolveInitialLanguage(language);
+  const slotLabel = SLOT_LABELS[slot]?.[lang] || slot;
+  switch (lang) {
+    case 'hi':
+      return `क्या आप ${date} को ${slotLabel} स्लॉट में पुनः डिलीवरी की पुष्टि करते हैं? कृपया "हाँ" या "नहीं" में बताएं।`;
+    case 'hinglish':
+      return `Kya aap ${date} ko ${slotLabel} slot mein re-attempt delivery confirm karte hain? Kripya "Haan" ya "Nahi" batayein.`;
+    case 'ta':
+      return `${date} அன்று ${slotLabel} நேரத்தில் மறு டெலிவரியை உறுதிப்படுத்துகிறீர்களா? "ஆம்" அல்லது "இல்லை" என பதிலளிக்கவும்.`;
+    default:
+      return `Please confirm: should I schedule your re-attempt delivery for ${date} in the ${slotLabel} slot? Reply Yes to confirm or No to change.`;
+  }
+}
+
+export function getReattemptClarificationReply(
+  language = 'en',
+  { outOfRange = false, allowedDates = [], missingDate = false, missingSlot = false } = {}
+) {
+  const lang = resolveInitialLanguage(language);
+  const datesText = allowedDates.join(', ');
+  if (outOfRange) {
+    switch (lang) {
+      case 'hi':
+        return `कृपया आज से 3 दिनों के भीतर की तारीख चुनें (रविवार को छोड़कर): ${datesText}। साथ ही स्लॉट (morning/afternoon/evening) भी बताएं।`;
+      case 'hinglish':
+        return `Kripya aaj se 3 din ke andar ki date chunein (Sunday chhodkar): ${datesText}, aur slot (morning/afternoon/evening) batayein.`;
+      case 'ta':
+        return `தயவுசெய்து இன்று முதல் 3 நாட்களுக்குள் (ஞாயிறு தவிர) ஒரு தேதியைத் தேர்ந்தெடுக்கவும்: ${datesText}, மற்றும் நேரம் (morning/afternoon/evening) தெரிவிக்கவும்.`;
+      default:
+        return `Please choose a delivery date within today to +3 days (excluding Sunday): ${datesText}, along with a slot (morning, afternoon, or evening).`;
+    }
+  }
+  if (missingDate && !missingSlot) {
+    switch (lang) {
+      case 'hi':
+        return `कृपया डिलीवरी की तारीख (YYYY-MM-DD) बताएं। उपलब्ध तारीखें: ${datesText}।`;
+      case 'hinglish':
+        return `Kripya delivery ki date (YYYY-MM-DD) batayein. Available dates: ${datesText}.`;
+      case 'ta':
+        return `தயவுசெய்து டெலிவரி தேதியை (YYYY-MM-DD) தெரிவிக்கவும். கிடைக்கும் தேதிகள்: ${datesText}.`;
+      default:
+        return `Please share your preferred delivery date (YYYY-MM-DD). Available dates: ${datesText}.`;
+    }
+  }
+  if (missingSlot && !missingDate) {
+    switch (lang) {
+      case 'hi':
+        return 'कृपया डिलीवरी स्लॉट बताएं: सुबह (morning), दोपहर (afternoon), या शाम (evening)।';
+      case 'hinglish':
+        return 'Kripya delivery slot batayein: morning (subah), afternoon (dopahar), ya evening (shaam).';
+      case 'ta':
+        return 'தயவுசெய்து டெலிவரி நேரத்தைத் தெரிவிக்கவும்: காலை (morning), மதியம் (afternoon), அல்லது மாலை (evening).';
+      default:
+        return 'Please share your preferred delivery slot: morning, afternoon, or evening.';
+    }
+  }
+  switch (lang) {
+    case 'hi':
+      return `कृपया पुनः डिलीवरी के लिए तारीख (${datesText}) और स्लॉट (morning/afternoon/evening) दोनों बताएं।`;
+    case 'hinglish':
+      return `Kripya re-attempt delivery ke liye date (${datesText}) aur slot (morning/afternoon/evening) dono batayein.`;
+    case 'ta':
+      return `மறு டெலிவரிக்கு தேதி (${datesText}) மற்றும் நேரம் (morning/afternoon/evening) இரண்டையும் தெரிவிக்கவும்.`;
+    default:
+      return `Please share both your preferred delivery date (${datesText}) and slot (morning, afternoon, or evening).`;
+  }
+}
+
+export function getNegativeConfirmationReply(language = 'en') {
+  const lang = resolveInitialLanguage(language);
+  switch (lang) {
+    case 'hi':
+      return 'ठीक है, मैंने कोई बदलाव दर्ज नहीं किया है। कृपया अपनी पसंदीदा तारीख और स्लॉट (morning/afternoon/evening) या सही पता बताएं।';
+    case 'hinglish':
+      return 'Theek hai, maine koi update save nahi kiya hai. Kripya apni pasandida date aur slot (morning/afternoon/evening) ya sahi address batayein.';
+    case 'ta':
+      return 'சரி, எந்த மாற்றமும் பதிவு செய்யப்படவில்லை. உங்கள் விருப்ப தேதி மற்றும் நேரம் (morning/afternoon/evening) அல்லது சரியான முகவரியை தெரிவிக்கவும்.';
+    default:
+      return 'No problem, I have not submitted any update. Please share the delivery date and slot (morning, afternoon, or evening) or address you prefer.';
+  }
+}
+
+export function getAlreadyCompletedReply(language = 'en') {
+  const lang = resolveInitialLanguage(language);
+  switch (lang) {
+    case 'hi':
+      return 'आपका डिलीवरी अपडेट पहले ही दर्ज किया जा चुका है। धन्यवाद!';
+    case 'hinglish':
+      return 'Aapka delivery update pehle hi save ho chuka hai. Dhanyawad!';
+    case 'ta':
+      return 'உங்கள் டெலிவரி புதுப்பிப்பு ஏற்கனவே பதிவு செய்யப்பட்டுவிட்டது. நன்றி!';
+    default:
+      return 'Your delivery update has already been confirmed and recorded. Thank you!';
+  }
+}
+
 export function getInitialOutreachTemplate({ language, brand, awb, codAmount }) {
   const lang = resolveInitialLanguage(language);
   const amount = `₹${codAmount ?? 0}`;

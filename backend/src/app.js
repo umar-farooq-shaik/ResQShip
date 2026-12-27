@@ -24,6 +24,7 @@ export function createApp({
   enableEvalApi = env.ENABLE_EVAL_API,
   evalLlmClient = null,
   evalTmsClientFactory = null,
+  nowFn = () => new Date(),
 } = {}) {
   const app = express();
 
@@ -54,6 +55,7 @@ export function createApp({
         llmClient: evalLlmClient,
         tmsClientFactory: evalTmsClientFactory,
         rateLimiter,
+        nowFn,
       })
     );
   }

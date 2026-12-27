@@ -215,4 +215,220 @@ describe('Automated Evaluation Endpoints (/api/eval/conversations)', () => {
     expect(afterStop.status).toBe(200);
     expect(afterStop.body.messages).toEqual([]);
   });
+
+  it('Hindi reattempt: resolves tomorrow morning even when LLM returns generic provide_info, confirms exact date/slot, and blocks duplicate confirmation write', async () => {
+    const sundayNow = new Date('2026-12-27T06:30:00.000Z'); // Sun 2026-12-27 12:00 IST -> tomorrow is 2026-12-28
+    const clients = [];
+    const evalLlmClient = {
+      generateStructuredDecision: vi.fn(async () => ({
+        decision: {
+          detected_language: 'hi',
+          intent: 'provide_info',
+          extracted_params: {},
+          requires_confirmation: false,
+          proposed_tool: 'none',
+          customer_reply: 'कृपया अपनी जानकारी साझा करें।',
+        },
+        usage: { promptTokens: 40, outputTokens: 15, estimatedCostInr: 0.004 },
+      })),
+    };
+    const app = createApp({
+      enableEvalApi: true,
+      evalLlmClient,
+      evalTmsClientFactory: (key) => {
+        const c = makeFakeTmsClient(key, { shipments });
+        clients.push(c);
+        return c;
+      },
+      nowFn: () => sundayNow,
+    });
+
+    const start = await request(app)
+      .post('/api/eval/conversations')
+      .send({ awb: 'EVAL-AWB-HI', tms_api_key: 'eval-tms-key-123' });
+    const convId = start.body.conversation_id;
+
+    // 1. Customer asks for tomorrow morning in Hindi -> must repeat 2026-12-28 & morning (सुबह), NO write yet
+    const r1 = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'कल सुबह डिलीवरी कर दें' });
+    expect(r1.status).toBe(200);
+    expect(r1.body.messages[0].text).toContain('2026-12-28');
+    expect(r1.body.messages[0].text).toContain('सुबह');
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+
+    // 2. Customer confirms -> executes exactly 1 TMS reattempt write
+    const r2 = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'हाँ, सही है' });
+    expect(r2.status).toBe(200);
+    expect(clients[0].postReattempt).toHaveBeenCalledTimes(1);
+    expect(clients[0].writes[0]).toMatchObject({
+      type: 'reattempt',
+      awb: 'EVAL-AWB-HI',
+      payload: { date: '2026-12-28', slot: 'morning' },
+    });
+
+    // 3. Duplicate confirmation WITHOUT Idempotency-Key -> still 0 extra TMS writes
+    const r3 = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'हाँ, सही है' });
+    expect(r3.status).toBe(200);
+    expect(clients[0].postReattempt).toHaveBeenCalledTimes(1);
+  });
+
+  it('English & Hinglish: handles Sunday rejection, incomplete/ambiguous replies, negative confirmation, and slot correction safely', async () => {
+    const sundayNow = new Date('2026-12-27T06:30:00.000Z'); // Sun 2026-12-27 IST
+    const clients = [];
+    const evalLlmClient = {
+      generateStructuredDecision: vi.fn(async ({ prompt }) => {
+        const parsed = JSON.parse(prompt);
+        const msg = parsed.latest_customer_message || '';
+        if (/maybe/i.test(msg)) {
+          return {
+            decision: {
+              detected_language: 'hinglish',
+              intent: 'redirect',
+              extracted_params: {},
+              requires_confirmation: false,
+              proposed_tool: 'none',
+              customer_reply: 'Kripya batayein.',
+            },
+            usage: { promptTokens: 30, outputTokens: 10, estimatedCostInr: 0.003 },
+          };
+        }
+        return {
+          decision: {
+            detected_language: 'en',
+            intent: 'reattempt',
+            extracted_params: {},
+            requires_confirmation: true,
+            proposed_tool: 'propose_reattempt',
+            customer_reply: 'Okay, noted.',
+          },
+          usage: { promptTokens: 30, outputTokens: 10, estimatedCostInr: 0.003 },
+        };
+      }),
+    };
+    const app = createApp({
+      enableEvalApi: true,
+      evalLlmClient,
+      evalTmsClientFactory: (key) => {
+        const c = makeFakeTmsClient(key, { shipments });
+        clients.push(c);
+        return c;
+      },
+      nowFn: () => sundayNow,
+    });
+
+    // English flow: Sunday rejected -> incomplete ("tomorrow") rejected -> "tomorrow morning" confirms -> "Yes, correct" writes
+    const sEn = await request(app)
+      .post('/api/eval/conversations')
+      .send({ awb: 'EVAL-AWB-EN', tms_api_key: 'eval-tms-key-123' });
+    const enId = sEn.body.conversation_id;
+
+    const sunRes = await request(app)
+      .post(`/api/eval/conversations/${enId}/messages`)
+      .send({ text: 'Deliver today morning' });
+    expect(sunRes.status).toBe(200);
+    expect(sunRes.body.messages[0].text).toContain('2026-12-28');
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+
+    const incompleteRes = await request(app)
+      .post(`/api/eval/conversations/${enId}/messages`)
+      .send({ text: 'Deliver tomorrow' });
+    expect(incompleteRes.status).toBe(200);
+    expect(incompleteRes.body.messages[0].text.toLowerCase()).toContain('slot');
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+
+    const validEn = await request(app)
+      .post(`/api/eval/conversations/${enId}/messages`)
+      .send({ text: 'Tomorrow morning please' });
+    expect(validEn.status).toBe(200);
+    expect(validEn.body.messages[0].text).toContain('2026-12-28');
+    expect(validEn.body.messages[0].text).toContain('morning');
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+
+    const confirmEn = await request(app)
+      .post(`/api/eval/conversations/${enId}/messages`)
+      .send({ text: 'Yes, correct' });
+    expect(confirmEn.status).toBe(200);
+    expect(clients[0].postReattempt).toHaveBeenCalledTimes(1);
+
+    // Hinglish flow: propose -> ambiguous ("maybe") -> negative ("Nahi") -> correction ("kal shaam") -> confirm ("Haan sahi hai")
+    const sHg = await request(app)
+      .post('/api/eval/conversations')
+      .send({ awb: 'EVAL-AWB-EN', tms_api_key: 'eval-tms-key-123' });
+    const hgId = sHg.body.conversation_id;
+    const hgClient = clients.at(-1);
+
+    const hg1 = await request(app)
+      .post(`/api/eval/conversations/${hgId}/messages`)
+      .send({ text: 'Kal subah bhej do' });
+    expect(hg1.body.messages[0].text).toContain('2026-12-28');
+
+    const hgAmb = await request(app)
+      .post(`/api/eval/conversations/${hgId}/messages`)
+      .send({ text: 'maybe' });
+    expect(hgAmb.body.messages[0].text).toContain('2026-12-28');
+    expect(hgClient.postReattempt).not.toHaveBeenCalled();
+
+    const hgNeg = await request(app)
+      .post(`/api/eval/conversations/${hgId}/messages`)
+      .send({ text: 'Nahi' });
+    expect(hgNeg.status).toBe(200);
+    expect(hgClient.postReattempt).not.toHaveBeenCalled();
+
+    const hgCorr = await request(app)
+      .post(`/api/eval/conversations/${hgId}/messages`)
+      .send({ text: 'Kal shaam bhej do' });
+    expect(hgCorr.body.messages[0].text).toContain('2026-12-28');
+    expect(hgCorr.body.messages[0].text).toContain('evening');
+    expect(hgClient.postReattempt).not.toHaveBeenCalled();
+
+    const hgConf = await request(app)
+      .post(`/api/eval/conversations/${hgId}/messages`)
+      .send({ text: 'Haan sahi hai' });
+    expect(hgConf.status).toBe(200);
+    expect(hgClient.postReattempt).toHaveBeenCalledTimes(1);
+    expect(hgClient.writes[0].payload).toMatchObject({ date: '2026-12-28', slot: 'evening' });
+  });
+
+  it('does not turn unrelated provide_info messages mentioning "today" into reattempt requests', async () => {
+    const evalLlmClient = {
+      generateStructuredDecision: vi.fn(async () => ({
+        decision: {
+          detected_language: 'en',
+          intent: 'provide_info',
+          extracted_params: {},
+          requires_confirmation: false,
+          proposed_tool: 'none',
+          customer_reply: 'Your order is currently pending NDR resolution.',
+        },
+        usage: { promptTokens: 20, outputTokens: 10, estimatedCostInr: 0.002 },
+      })),
+    };
+    const clients = [];
+    const app = createApp({
+      enableEvalApi: true,
+      evalLlmClient,
+      evalTmsClientFactory: (key) => {
+        const c = makeFakeTmsClient(key, { shipments });
+        clients.push(c);
+        return c;
+      },
+    });
+
+    const start = await request(app)
+      .post('/api/eval/conversations')
+      .send({ awb: 'EVAL-AWB-EN', tms_api_key: 'eval-tms-key-123' });
+
+    const res = await request(app)
+      .post(`/api/eval/conversations/${start.body.conversation_id}/messages`)
+      .send({ text: 'What is my order status today?' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.messages[0].text).toBe('Your order is currently pending NDR resolution.');
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+  });
 });
