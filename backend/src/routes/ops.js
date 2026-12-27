@@ -58,7 +58,7 @@ export function createOpsRouter({
         const { data: batch, error: caseErr } = await db
           .from('recovery_cases')
           .select(
-            'state, outcome, human_takeover, estimated_ai_cost_inr, sla_due_at, resolved_at, ndr_events(reason_code), shipments(customers(preferred_language)), conversations(detected_language)'
+            'state, outcome, human_takeover, estimated_ai_cost_inr, sla_due_at, resolved_at, created_at, ndr_events(reason_code), shipments(customers(preferred_language)), conversations(detected_language)'
           )
           .range(from, from + PAGE_SIZE - 1);
         if (caseErr) throw caseErr;
@@ -77,6 +77,8 @@ export function createOpsRouter({
       let pending = 0;
       let totalAiCostInr = 0;
       let slaBreached = 0;
+      let contacted = 0;
+      const resolveDurationsMin = [];
       const nowMs = Date.now();
 
       const reasonDistribution = {};
@@ -85,11 +87,17 @@ export function createOpsRouter({
 
       for (const r of rows) {
         stateDistribution[r.state] = (stateDistribution[r.state] || 0) + 1;
+        if (r.state !== 'NEW') contacted++;
         if (r.state === 'RESCUED') rescued++;
         else if (r.state === 'CONFIRMED_RTO') rto++;
         else if (r.state === 'OPTED_OUT') optedOut++;
         else if (r.state === 'ESCALATED_TO_HUMAN') escalated++;
         else pending++;
+
+        if (r.resolved_at && r.created_at) {
+          const mins = (new Date(r.resolved_at).getTime() - new Date(r.created_at).getTime()) / 60_000;
+          if (Number.isFinite(mins) && mins >= 0) resolveDurationsMin.push(mins);
+        }
 
         if (r.human_takeover) humanTakeover++;
         totalAiCostInr += Number(r.estimated_ai_cost_inr || 0);
@@ -109,12 +117,25 @@ export function createOpsRouter({
       }
 
       const closedCount = rescued + rto + optedOut;
+      const resolved = closedCount;
       const recoveryRatePct = closedCount > 0 ? Number(((rescued / closedCount) * 100).toFixed(1)) : 0;
       const rtoPreventionRatePct =
         totalCases > 0 ? Number(((rescued / totalCases) * 100).toFixed(1)) : 0;
       const estimatedRtoSavingsInr = rescued * 175; // midpoint of INR 150-200 from client_brief.md
       const costPerRescueInr =
         rescued > 0 ? Number((totalAiCostInr / rescued).toFixed(4)) : Number(totalAiCostInr.toFixed(4));
+
+      resolveDurationsMin.sort((a, b) => a - b);
+      const avgTimeToResolveMin =
+        resolveDurationsMin.length > 0
+          ? Number(
+              (resolveDurationsMin.reduce((sum, v) => sum + v, 0) / resolveDurationsMin.length).toFixed(1)
+            )
+          : 0;
+      const medianTimeToResolveMin =
+        resolveDurationsMin.length > 0
+          ? Number(resolveDurationsMin[Math.floor(resolveDurationsMin.length / 2)].toFixed(1))
+          : 0;
 
       const { count: voiceCallsCount } = await db
         .from('voice_call_records')
@@ -124,6 +145,8 @@ export function createOpsRouter({
         ok: true,
         metrics: {
           totalCases,
+          contacted,
+          resolved,
           rescued,
           rto,
           optedOut,
@@ -136,6 +159,8 @@ export function createOpsRouter({
           estimatedRtoSavingsInr,
           totalAiCostInr: Number(totalAiCostInr.toFixed(4)),
           costPerRescueInr,
+          medianTimeToResolveMin,
+          avgTimeToResolveMin,
           voiceCallsCount: voiceCallsCount || 0,
         },
         reasonDistribution,

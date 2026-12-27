@@ -19,6 +19,7 @@ import {
   getSafeReply,
 } from './language.js';
 import { createAgentTools } from './tools.js';
+import { getBrandConfig } from './brandConfig.js';
 
 function extractLandmarkFallback(text) {
   const clean = String(text || '').trim();
@@ -41,6 +42,7 @@ export class NdrRescueAgentOrchestrator {
 
   _buildSystemInstruction(context, language, pendingAction) {
     const todayIst = formatIstDate(this.nowFn());
+    const brandCfg = getBrandConfig(context?.brand);
     return [
       'You are ResQShip, a logistics NDR recovery assistant for Dellivery.',
       'Return ONLY structured JSON matching the response schema.',
@@ -56,6 +58,7 @@ export class NdrRescueAgentOrchestrator {
       '- If customer asks for a refund/discount, set intent="no_promise" and decline politely.',
       '- If customer insists they never ordered or refuses, set intent="rto" and proposed_tool="propose_rto".',
       '- If COD_NOT_READY, offer prepaid switch (intent="prepaid", proposed_tool="propose_prepaid_switch").',
+      `- Brand tone (${brandCfg.brand}): ${brandCfg.tone}. Allowed actions: ${brandCfg.allowedActions.join(', ')}.`,
       `- Today (IST): ${todayIst}. Respond in language="${language}" preserving native script (hi=Devanagari, ta=Tamil, hinglish=Roman Hindi, en=English).`,
       `Shipment context (non-PII): ${JSON.stringify(context)}`,
       pendingAction ? `Pending action awaiting confirmation: ${JSON.stringify(redactToolPayload(pendingAction))}` : '',

@@ -68,14 +68,22 @@ export function Dashboard() {
       </div>
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <KpiCard label="Total NDR Cases" value={m.totalCases} hint={`Pending: ${m.pending}`} />
+        <KpiCard
+          label="Total NDR Cases"
+          value={m.totalCases}
+          hint={`Contacted: ${m.contacted ?? 0} · Pending: ${m.pending}`}
+        />
         <KpiCard
           label="Rescued Shipments"
           value={m.rescued}
-          hint={`Recovery rate (closed cases): ${m.recoveryRatePct}% · Recovery rate (all cases): ${m.rtoPreventionRatePct ?? 0}%`}
+          hint={`Resolved: ${m.resolved ?? m.rescued} · Recovery rate (closed cases): ${m.recoveryRatePct}% · Recovery rate (all cases): ${m.rtoPreventionRatePct ?? 0}%`}
         />
         <KpiCard label="Est. RTO Savings" value={`₹${m.estimatedRtoSavingsInr}`} hint="₹175 midpoint / rescue" />
-        <KpiCard label="Estimated AI cost / rescued" value={`₹${m.costPerRescueInr}`} hint="Target: < ₹10" />
+        <KpiCard
+          label="Estimated AI cost / rescued"
+          value={`₹${m.costPerRescueInr}`}
+          hint={`Target: < ₹10 · Median resolve: ${m.medianTimeToResolveMin ?? 0}m`}
+        />
         <KpiCard label="Confirmed RTO" value={m.rto} hint={`Opted out: ${m.optedOut}`} />
         <KpiCard label="Escalated / Takeover" value={`${m.escalated} / ${m.humanTakeover}`} />
         <KpiCard label="SLA Breached (>30m)" value={m.slaBreached} />

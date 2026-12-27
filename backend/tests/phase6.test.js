@@ -273,8 +273,11 @@ describe('Phase 6 — Backend JWT Verification & RBAC Enforcement', () => {
       .set('Authorization', 'Bearer tok-view');
     expect(summaryRes.status).toBe(200);
     expect(summaryRes.body.metrics.totalCases).toBe(2);
+    expect(summaryRes.body.metrics.contacted).toBe(1);
+    expect(summaryRes.body.metrics.resolved).toBe(1);
     expect(summaryRes.body.metrics.recoveryRatePct).toBe(100);
     expect(summaryRes.body.metrics.rtoPreventionRatePct).toBe(50);
+    expect(summaryRes.body.metrics.medianTimeToResolveMin).toBe(0);
     expect(summaryRes.body.languageDistribution).toEqual({ hi: 1, ta: 1 });
   });
 });

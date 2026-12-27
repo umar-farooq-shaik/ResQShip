@@ -17,6 +17,10 @@ const envSchema = z.object({
   TMS_API_KEY: z.string().optional().default(''),
   TMS_WEBHOOK_SECRET: z.string().optional().default(''),
   GEMINI_API_KEY: z.string().optional().default(''),
+  ENABLE_EVAL_API: z.preprocess(
+    (v) => (typeof v === 'string' ? v.trim().toLowerCase() === 'true' : Boolean(v)),
+    z.boolean().default(false)
+  ),
   PII_ENCRYPTION_KEY: z.preprocess(
     (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
     z

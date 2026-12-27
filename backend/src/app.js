@@ -1,10 +1,12 @@
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 import { env } from './config/env.js';
 import { createWebhookRouter } from './routes/webhooks.js';
 import { createSimulatorRouter } from './routes/simulator.js';
 import { createOpsRouter } from './routes/ops.js';
+import { createEvalRouter } from './routes/eval.js';
 import { createAuthMiddleware, requireRole } from './middleware/auth.js';
 
 export function createApp({
@@ -19,6 +21,9 @@ export function createApp({
   authClient = null,
   authMiddleware = null,
   webhookSecret = env.TMS_WEBHOOK_SECRET,
+  enableEvalApi = env.ENABLE_EVAL_API,
+  evalLlmClient = null,
+  evalTmsClientFactory = null,
 } = {}) {
   const app = express();
 
@@ -32,6 +37,26 @@ export function createApp({
 
   // Webhook uses shared-secret verification (no user JWT)
   app.use('/api/v1/webhooks', createWebhookRouter({ syncService, webhookSecret }));
+
+  // Automated challenge evaluation endpoints (isolated from ops routes; enabled only via ENABLE_EVAL_API)
+  if (enableEvalApi) {
+    const evalLimiter = rateLimit({
+      windowMs: 60_000,
+      max: 60,
+      standardHeaders: true,
+      legacyHeaders: false,
+      message: { error: { code: 'RATE_LIMITED', message: 'Too many evaluation requests.' } },
+    });
+    app.use(
+      '/api/eval',
+      evalLimiter,
+      createEvalRouter({
+        llmClient: evalLlmClient,
+        tmsClientFactory: evalTmsClientFactory,
+        rateLimiter,
+      })
+    );
+  }
 
   // Mandatory JWT verification + RBAC gate for all business API routes
   const requireAuth = authMiddleware || createAuthMiddleware({ authClient, db });

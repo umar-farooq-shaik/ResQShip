@@ -11,6 +11,7 @@ import {
   isConfirmationMessage,
 } from '../src/agent/language.js';
 import { GeminiClient, GeminiConfigError, GOLD_ACTIONS } from '../src/agent/geminiClient.js';
+import { getBrandConfig } from '../src/agent/brandConfig.js';
 import { NdrRescueAgentOrchestrator } from '../src/agent/orchestrator.js';
 import { loadEvalConversations, summarizeEvalDataset } from './eval/runEval.js';
 
@@ -417,5 +418,17 @@ describe('Phase 4 — 300-Conversation Eval Dataset Integrity', () => {
     expect(summary.byLang.hinglish).toBe(88);
     expect(summary.byLang.hi).toBe(69);
     expect(summary.byLang.ta).toBe(49);
+  });
+
+  it('G2: returns brand-level tone, allowed actions, and supported languages with safe default fallback', () => {
+    const wakefit = getBrandConfig('Wakefit');
+    expect(wakefit.brand).toBe('Wakefit');
+    expect(wakefit.allowedActions).toContain('reattempt');
+    expect(wakefit.supportedLanguages).toEqual(['en', 'hi', 'hinglish', 'ta']);
+
+    const unknown = getBrandConfig('UnknownBrand');
+    expect(unknown.brand).toBe('UnknownBrand');
+    expect(unknown.tone.length).toBeGreaterThan(0);
+    expect(unknown.allowedActions).toContain('opt_out');
   });
 });
