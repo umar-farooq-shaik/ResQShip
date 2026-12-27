@@ -58,7 +58,6 @@ export function Dashboard() {
           <p className="text-xs text-slate-500">Live metrics computed directly from Supabase recovery cases.</p>
         </div>
         <div className="flex items-center gap-2 text-xs text-slate-500">
-          <SimulatedBadge label="CHAT & VOICE SIMULATED" />
           {data.rateLimiter && (
             <span className="rounded border border-slate-200 bg-white px-2 py-1">
               TMS Limiter: {data.rateLimiter.usedInWindow}/{data.rateLimiter.maxRequests} RPM
@@ -66,6 +65,7 @@ export function Dashboard() {
           )}
         </div>
       </div>
+
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <KpiCard
