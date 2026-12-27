@@ -491,4 +491,100 @@ describe('Automated Evaluation Endpoints (/api/eval/conversations)', () => {
       });
     }
   });
+
+  it('Hindi multi-turn clarification: fallback parses "28 दिसंबर सुबह", rejects wrong month "28 जनवरी सुबह", and writes only after "हाँ, सही है।"', async () => {
+    const sundayNow = new Date('2026-12-27T06:30:00.000Z');
+    const clients = [];
+    const evalLlmClient = {
+      generateStructuredDecision: vi
+        .fn()
+        // Turn 1: agent asks for clarification in Hindi
+        .mockResolvedValueOnce({
+          decision: {
+            detected_language: 'hi',
+            intent: 'redirect',
+            extracted_params: {},
+            requires_confirmation: false,
+            proposed_tool: 'none',
+            customer_reply: 'कृपया डिलीवरी के लिए तारीख और स्लॉट स्पष्ट करें।',
+          },
+          usage: { promptTokens: 40, outputTokens: 15, estimatedCostInr: 0.004 },
+        })
+        // Turn 2 (wrong month "28 जनवरी सुबह"): LLM returns empty extracted_params -> must NOT pick 2026-12-28
+        .mockResolvedValueOnce({
+          decision: {
+            detected_language: 'hi',
+            intent: 'reattempt',
+            extracted_params: {},
+            requires_confirmation: true,
+            proposed_tool: 'propose_reattempt',
+            customer_reply: 'कृपया तारीख बताएं।',
+          },
+          usage: { promptTokens: 40, outputTokens: 15, estimatedCostInr: 0.004 },
+        })
+        // Turn 3 ("28 दिसंबर सुबह"): LLM returns incomplete extracted_params & English reply -> fallback extracts 2026-12-28 + morning, replies in Hindi
+        .mockResolvedValueOnce({
+          decision: {
+            detected_language: 'en',
+            intent: 'provide_info',
+            extracted_params: {},
+            requires_confirmation: false,
+            proposed_tool: 'none',
+            customer_reply: 'Please confirm reattempt on 2026-12-28 morning.',
+          },
+          usage: { promptTokens: 40, outputTokens: 15, estimatedCostInr: 0.004 },
+        }),
+    };
+    const app = createApp({
+      enableEvalApi: true,
+      evalLlmClient,
+      evalTmsClientFactory: (key) => {
+        const c = makeFakeTmsClient(key, { shipments });
+        clients.push(c);
+        return c;
+      },
+      nowFn: () => sundayNow,
+    });
+
+    const start = await request(app)
+      .post('/api/eval/conversations')
+      .send({ awb: 'EVAL-AWB-HI', tms_api_key: 'eval-tms-key-123' });
+    const convId = start.body.conversation_id;
+
+    // 1. Clarification turn in Hindi
+    const t1 = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'कल सुबह डिलीवरी दोबारा कर दें।' });
+    expect(t1.status).toBe(200);
+    expect(t1.body.messages[0].text).toMatch(/[\u0900-\u097F]/);
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+
+    // 2. Wrong month ("28 जनवरी सुबह") -> must NOT enter confirmation for 2026-12-28 or write to TMS
+    const tWrongMonth = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: '28 जनवरी सुबह' });
+    expect(tWrongMonth.status).toBe(200);
+    expect(tWrongMonth.body.messages[0].text).toMatch(/[\u0900-\u097F]/);
+    expect(tWrongMonth.body.messages[0].text).toContain('उपलब्ध तारीखें');
+    expect(tWrongMonth.body.messages[0].text).not.toContain('पुष्टि');
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+
+    // 3. Valid date/slot ("28 दिसंबर सुबह") with empty LLM params -> fallback extracts 2026-12-28 + morning, replies in Hindi, no write yet
+    const t2 = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: '28 दिसंबर सुबह' });
+    expect(t2.status).toBe(200);
+    expect(t2.body.messages[0].text).toMatch(/[\u0900-\u097F]/);
+    expect(t2.body.messages[0].text).toContain('2026-12-28');
+    expect(clients[0].postReattempt).not.toHaveBeenCalled();
+
+    // 4. Affirmative confirmation -> executes exactly 1 TMS reattempt write
+    const t3 = await request(app)
+      .post(`/api/eval/conversations/${convId}/messages`)
+      .send({ text: 'हाँ, सही है।' });
+    expect(t3.status).toBe(200);
+    expect(t3.body.messages[0].text).toMatch(/[\u0900-\u097F]/);
+    expect(clients[0].postReattempt).toHaveBeenCalledTimes(1);
+    expect(clients[0].writes[0].payload).toMatchObject({ date: '2026-12-28', slot: 'morning' });
+  });
 });

@@ -24,9 +24,18 @@ export function resolveInitialLanguage(preferredLanguage) {
   return 'en';
 }
 
+const NON_SWITCHING_LATIN_TOKENS = new Set([
+  'morning', 'afternoon', 'evening', 'slot', 'date', 'am', 'pm',
+  'jan', 'january', 'feb', 'february', 'mar', 'march', 'apr', 'april',
+  'may', 'jun', 'june', 'jul', 'july', 'aug', 'august', 'sep', 'sept',
+  'september', 'oct', 'october', 'nov', 'november', 'dec', 'december',
+  'st', 'nd', 'rd', 'th',
+]);
+
 /**
  * Detects language & script from a customer message.
- * Devanagari -> 'hi', Tamil -> 'ta', Romanized Hindi cues -> 'hinglish', else fallback ('en').
+ * Devanagari -> 'hi', Tamil -> 'ta', Romanized Hindi cues -> 'hinglish'.
+ * Preserves fallback on numeric/date/slot-only or short confirmation/negation replies.
  */
 export function detectLanguage(text, fallback = 'en') {
   const clean = String(text || '').trim();
@@ -37,13 +46,29 @@ export function detectLanguage(text, fallback = 'en') {
   if (DEVANAGARI_REGEX.test(clean)) return 'hi';
 
   const tokens = clean.toLowerCase().match(/[a-z]+/g) || [];
+  if (tokens.length === 0) return safeFallback;
+
   let hinglishHits = 0;
   for (const tok of tokens) {
     if (HINGLISH_KEYWORDS.has(tok)) hinglishHits++;
   }
-  if (hinglishHits >= 2 || (tokens.length <= 3 && hinglishHits >= 1 && !/\b(yes|no|correct|stop|cancel|morning|evening|afternoon)\b/i.test(clean))) {
+  if (
+    hinglishHits >= 2 ||
+    (tokens.length <= 3 &&
+      hinglishHits >= 1 &&
+      !/\b(yes|no|correct|stop|cancel|morning|evening|afternoon)\b/i.test(clean))
+  ) {
     return 'hinglish';
   }
+
+  if (
+    isConfirmationMessage(clean) ||
+    isNegativeConfirmationMessage(clean) ||
+    tokens.every((tok) => NON_SWITCHING_LATIN_TOKENS.has(tok))
+  ) {
+    return safeFallback;
+  }
+
   return 'en';
 }
 

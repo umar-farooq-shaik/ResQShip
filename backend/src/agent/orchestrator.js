@@ -40,6 +40,21 @@ function extractLandmarkFallback(text) {
   return '';
 }
 
+const MONTH_NAME_TO_NUM = Object.freeze({
+  jan: '01', january: '01', जनवरी: '01',
+  feb: '02', february: '02', फ़रवरी: '02', फरवरी: '02',
+  mar: '03', march: '03', मार्च: '03',
+  apr: '04', april: '04', अप्रैल: '04',
+  may: '05', मई: '05',
+  jun: '06', june: '06', जून: '06',
+  jul: '07', july: '07', जुलाई: '07',
+  aug: '08', august: '08', अगस्त: '08',
+  sep: '09', sept: '09', september: '09', सितंबर: '09', सितम्बर: '09',
+  oct: '10', october: '10', अक्टूबर: '10',
+  nov: '11', november: '11', नवंबर: '11', नवम्बर: '11',
+  dec: '12', december: '12', दिसंबर: '12', दिसम्बर: '12',
+});
+
 function extractReattemptFallback(text, now = new Date()) {
   const clean = String(text || '').trim();
   if (!clean) return { date: '', slot: '' };
@@ -55,6 +70,20 @@ function extractReattemptFallback(text, now = new Date()) {
     date = addDaysToIsoDate(todayIst, 1);
   } else if (/(\btoday\b|\baaj\b|आज|இன்று)/i.test(clean)) {
     date = todayIst;
+  } else {
+    const dayMonthMatch = clean.match(
+      /\b(\d{1,2})\s*(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|जनवरी|फ़रवरी|फरवरी|मार्च|अप्रैल|मई|जून|जुलाई|अगस्त|सितंबर|सितम्बर|अक्टूबर|नवंबर|नवम्बर|दिसंबर|दिसम्बर)(?=$|[\s,.;!?।])/i
+    );
+    if (dayMonthMatch) {
+      const targetDay = String(Number(dayMonthMatch[1])).padStart(2, '0');
+      const targetMonth = MONTH_NAME_TO_NUM[dayMonthMatch[2].toLowerCase()];
+      if (targetMonth) {
+        const matched = getAllowedReattemptDates(now).find((d) =>
+          d.endsWith(`-${targetMonth}-${targetDay}`)
+        );
+        if (matched) date = matched;
+      }
+    }
   }
 
   let slot = '';
